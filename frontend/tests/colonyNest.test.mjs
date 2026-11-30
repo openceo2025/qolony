@@ -8,6 +8,7 @@ import {
   canDigBelow,
   canEditRoom,
   layoutNest,
+  leaderSpot,
   pathBetween,
   roleAccessory,
   standingSpot,
@@ -113,4 +114,14 @@ test("role looks and edit permissions", () => {
   assert.equal(canChangeRole("manager", "m", "x", "member", "manager", ["r1"], mine), false);
   assert.equal(canChangeRole("manager", "m", "x", "member", "chief", ["r2"], mine), false);
   assert.equal(canChangeRole("chief", "c", "x", "member", "member", ["r1"], mine), false);
+});
+
+test("部屋の主は一段高い台の上、メンバーはその下の床に並ぶ", () => {
+  const layout = layoutNest([team("t1", null, ["lead", "a", "b"], { LeaderUserId: "lead" })], ["boss", "lead", "a", "b"], ["boss"]);
+  const room = layout.byId.get("t1");
+  const top = leaderSpot(room);
+  const floor = [0, 1].map((i) => standingSpot(room, i, 2));
+  for (const spot of floor) assert.ok(spot.y - top.y > 30, "メンバーは主より下");
+  assert.equal(top.x, room.x);
+  assert.ok(top.y > room.y - room.h / 2 + 20, "主は天井より下（部屋の中）");
 });

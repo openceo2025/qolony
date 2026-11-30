@@ -11,7 +11,7 @@ from typing import Any, Iterator, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,7 @@ from app.api.serializers import to_jsonable
 from app.runtime import Runtime, build_runtime
 from app.iquavis.sync import IquavisConflictPermissionError, IquavisConflictStaleError
 from app.tms_core.domain.colony import ColonyPermissionError
+from app.tms_core.services.colony import FrameInput, Keep, SpotInput
 from app.tms_core.services.core import UserInputError, task_revision
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,27 @@ class ColonyPolicyUpdateBody(BaseModel):
     y: float | None = None
 
 
+class ColonySpotBody(BaseModel):
+    task_id: str
+    x: float
+    y: float
+
+
+class ColonyFrameBody(BaseModel):
+    task_id: str
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class ColonyKeepBody(BaseModel):
+    """いま画面に見えている位置。自動で並んでいたものを固め、置いたもの以外が跳ねないようにする。"""
+
+    areas: list[ColonyFrameBody] = Field(default_factory=list)
+    sweets: list[ColonySpotBody] = Field(default_factory=list)
+
+
 class ColonySweetBody(BaseModel):
     user_id: str
     area_task_id: str
@@ -304,12 +326,29 @@ class ColonySweetBody(BaseModel):
     size: int
     assigned_manhour: int
     end_date: str
+    # 落とした場所。無ければ今までどおり自動で並べる。
+    x: float | None = None
+    y: float | None = None
+    keep: ColonyKeepBody = Field(default_factory=ColonyKeepBody)
 
 
 class ColonyAreaBody(BaseModel):
     user_id: str
     name: str
     end_date: str
+    # 地面に引いた枠。無ければ今までどおり自動で並べる。
+    x: float | None = None
+    y: float | None = None
+    w: float | None = None
+    h: float | None = None
+    keep: ColonyKeepBody = Field(default_factory=ColonyKeepBody)
+
+
+class ColonyLayoutBody(BaseModel):
+    user_id: str
+    areas: list[ColonyFrameBody] = Field(default_factory=list)
+    sweets: list[ColonySpotBody] = Field(default_factory=list)
+    keep: ColonyKeepBody = Field(default_factory=ColonyKeepBody)
 
 
 class ColonyAssignBody(BaseModel):
@@ -333,6 +372,12 @@ class TaskCreateBody(BaseModel):
 class TaskMemoBody(BaseModel):
     user_id: str
     memo: str
+    expected_revision: str | None = None
+
+
+class TaskNameBody(BaseModel):
+    user_id: str
+    name: str
     expected_revision: str | None = None
 
 
@@ -679,6 +724,8 @@ def get_meta() -> dict[str, Any]:
             "CreateDate": project.CreateDate.isoformat() if project.CreateDate else None,
         },
         "split_templates": to_jsonable(rt.settings.split_templates),
+        # 巣の外の「予定ではここまで進んでいるはず」を稼働日で数えるために渡す（土日は画面側で除く）。
+        "holidays": sorted(day.isoformat() for day in getattr(getattr(rt.settings, "calendar", None), "holidays", ())),
         # iQUAVIS 連携は任意。WebAPI か Excel マクロブックのどちらかが設定されているときだけ画面に出す。
         "iquavis": {
             "available": bool(
@@ -893,6 +940,14 @@ def create_task(body: TaskCreateBody) -> dict[str, Any]:
             memo=body.memo,
         )
     return {"status": "ok", "warnings": warnings}
+
+
+@app.post("/api/tasks/{task_id}/name")
+def rename_task(task_id: str, body: TaskNameBody) -> dict[str, Any]:
+    rt = get_runtime()
+    with _guard_task_revision(rt, task_id, body.expected_revision, operator_user_id=_operator_user_id(body)):
+        rt.service.rename_task(task_id, body.name, operator_user_id=body.user_id)
+        return _task_mutation_payload(rt, task_id)
 
 
 @app.post("/api/tasks/{task_id}/memo")
@@ -1350,6 +1405,25 @@ def get_colony_contributions(user_id: str = Query(...), year_month: str = Query(
     return to_jsonable(get_runtime().colony.contributions(user_id, year_month))
 
 
+@app.get("/api/board/work")
+def get_board_work(user_id: str = Query(...)) -> dict[str, Any]:
+    return to_jsonable(get_runtime().board.work(user_id))
+
+
+@app.get("/api/board/people")
+def get_board_people(user_id: str = Query(...)) -> dict[str, Any]:
+    return to_jsonable(get_runtime().board.people(user_id))
+
+
+@app.get("/api/colony/achievements")
+def get_colony_achievements(
+    user_id: str = Query(...),
+    year_month: str = Query(...),
+    period_months: int = Query(1),
+) -> dict[str, Any]:
+    return to_jsonable(get_runtime().colony.achievements(user_id, year_month, period_months))
+
+
 @app.post("/api/colony/roles")
 def set_colony_role(body: ColonyRoleBody) -> dict[str, Any]:
     get_runtime().colony.set_role(body.user_id, body.target_user_id, body.role)
@@ -1423,6 +1497,13 @@ def erase_colony_policy(policy_id: str, body: ColonyActorBody) -> dict[str, Any]
     return {"status": "ok"}
 
 
+def _colony_keep(body: ColonyKeepBody) -> Keep:
+    return Keep(
+        Areas=tuple(FrameInput(a.task_id, a.x, a.y, a.w, a.h) for a in body.areas),
+        Sweets=tuple(SpotInput(s.task_id, s.x, s.y) for s in body.sweets),
+    )
+
+
 @app.post("/api/colony/sweets")
 def drop_colony_sweet(body: ColonySweetBody) -> dict[str, Any]:
     rt = get_runtime()
@@ -1434,6 +1515,8 @@ def drop_colony_sweet(body: ColonySweetBody) -> dict[str, Any]:
             size=body.size,
             assigned_minutes=body.assigned_manhour,
             end_date=_colony_date(body.end_date),
+            spot=(body.x, body.y) if body.x is not None and body.y is not None else None,
+            keep=_colony_keep(body.keep),
         )
     return {"status": "ok", "task_id": task_id, "warnings": warnings}
 
@@ -1441,9 +1524,31 @@ def drop_colony_sweet(body: ColonySweetBody) -> dict[str, Any]:
 @app.post("/api/colony/areas")
 def create_colony_area(body: ColonyAreaBody) -> dict[str, Any]:
     rt = get_runtime()
+    frame = (
+        (body.x, body.y, body.w, body.h)
+        if None not in (body.x, body.y, body.w, body.h)
+        else None
+    )
     with _guard_task_mutation():
-        task_id, warnings = rt.colony.create_area(body.user_id, name=body.name, end_date=_colony_date(body.end_date))
+        task_id, warnings = rt.colony.create_area(
+            body.user_id,
+            name=body.name,
+            end_date=_colony_date(body.end_date),
+            frame=frame,  # type: ignore[arg-type]
+            keep=_colony_keep(body.keep),
+        )
     return {"status": "ok", "task_id": task_id, "warnings": warnings}
+
+
+@app.post("/api/colony/layout")
+def arrange_colony(body: ColonyLayoutBody) -> dict[str, Any]:
+    get_runtime().colony.arrange(
+        body.user_id,
+        areas=[FrameInput(a.task_id, a.x, a.y, a.w, a.h) for a in body.areas],
+        sweets=[SpotInput(s.task_id, s.x, s.y) for s in body.sweets],
+        keep=_colony_keep(body.keep),
+    )
+    return {"status": "ok"}
 
 
 @app.post("/api/colony/tasks/{task_id}/assign")
@@ -1618,6 +1723,16 @@ def hold_iquavis_conflict(task_id: str, body: IQuavisConflictHoldBody) -> dict[s
             )
     except IquavisConflictPermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/board", include_in_schema=False)
+def board_page() -> FileResponse:
+    """管理ボード。通常の画面とは別の入口にして、管理職にはこの URL を配る。"""
+    for root in (FRONTEND_DIST_DIR, FRONTEND_ROOT_DIR):
+        page = root / "board.html"
+        if page.is_file():
+            return FileResponse(page)
+    raise HTTPException(status_code=404, detail="管理ボードの画面がまだ作られていません（frontend をビルドしてください）")
 
 
 if FRONTEND_DIST_DIR.exists():

@@ -768,8 +768,92 @@
 }
 .colony .note-area span {
   font-size: 10px;
-  white-space: nowrap;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: #675741;
+}
+
+/* 予定と実際の円グラフ。緑 = 予定どおり進んだ分、青 = 予定より先、赤 = 予定に足りない、薄い色 = これから。 */
+.colony {
+  --pace-done: #3f8f5c;
+  --pace-ahead: #2e78c7;
+  --pace-behind: #d0463b;
+  --pace-rest: #e7dac2;
+}
+.colony .note-area.with-pace:before {
+  background: conic-gradient(
+    var(--pace-done) 0 var(--pace-a),
+    var(--pace-mid) var(--pace-a) var(--pace-b),
+    var(--pace-rest) var(--pace-b) 360deg
+  );
+}
+.colony .note-area.with-pace strong {
+  color: #43322c;
+}
+.colony .note-food.with-pace {
+  padding-left: 50px;
+}
+.colony .note-food.with-pace:before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  width: 32px;
+  height: 32px;
+  margin-top: -16px;
+  border-radius: 50%;
+  background: conic-gradient(
+    var(--pace-done) 0 var(--pace-a),
+    var(--pace-mid) var(--pace-a) var(--pace-b),
+    var(--pace-rest) var(--pace-b) 360deg
+  );
+  box-shadow: inset 0 0 0 1px #00000014;
+}
+.colony .note-food.with-pace span {
+  font-size: 10px;
+  color: #675741;
+}
+.colony .pace-legend {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #fff6e4e8;
+  border: 1px solid #95714f55;
+  border-radius: 9px;
+  min-height: 28px;
+  padding: 4px 10px;
+  color: #735941;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.colony .pace-legend i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-left: 5px;
+}
+.colony .pace-legend i:first-child {
+  margin-left: 0;
+}
+.colony .pace-legend .done {
+  background: var(--pace-done);
+}
+.colony .pace-legend .ahead {
+  background: var(--pace-ahead);
+}
+.colony .pace-legend .behind {
+  background: var(--pace-behind);
+}
+.colony .pace-legend .rest {
+  background: var(--pace-rest);
+  box-shadow: inset 0 0 0 1px #b8a17e;
+}
+@media (max-width: 640px) {
+  .colony .pace-legend {
+    display: none;
+  }
 }
 .colony .note-line {
   background: #f6eacf;

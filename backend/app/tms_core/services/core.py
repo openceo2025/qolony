@@ -1353,6 +1353,19 @@ class TmsService:
             raise UserInputError("繧ｿ繧ｹ繧ｯ縺瑚ｦ九▽縺九ｊ縺ｾ縺帙ｓ")
         return task
 
+    def rename_task(self, task_id: str, name: str, operator_user_id: str | None = None) -> None:
+        """タスク名だけを変える。巣の外の吹き出しで名前を直接書き換えるときに使う（保存ボタンなし）。"""
+        task = self.repository.get_task(task_id)
+        if task is None:
+            raise UserInputError("タスクが見つかりません")
+        self._ensure_task_edit_permission(task, operator_user_id)
+        if task.Status in TERMINAL_TASK_STATUSES:
+            raise UserInputError("完了・中止タスクは編集できません")
+        clean = " ".join(name.split())
+        if not clean:
+            raise UserInputError("タスク名を入力してください")
+        self.repository.update_task_name(task_id, clean[:1024])
+
     def set_task_memo(self, task_id: str, memo: str, operator_user_id: str | None = None) -> None:
         task = self.repository.get_task(task_id)
         if task is None:

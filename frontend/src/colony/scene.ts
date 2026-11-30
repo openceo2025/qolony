@@ -12,11 +12,25 @@ import {
   roles,
 } from "./model";
 import { landscape } from "./landscape";
-import type { Accessory, CrewAnt, Food, Point, World } from "./model";
+import type { Accessory, AreaFrame, Box, CrewAnt, Food, Point, World } from "./model";
 import { mapAnnotations, roamingProfiles, type AntAnchor } from "./annotations";
 import { drawSweet, drawSweetFar } from "./sweetArt";
 import { carryPose } from "./liveModel";
 import { roleAccessory } from "./nestModel";
+import {
+  GRID,
+  areaProblem,
+  boxFromDrag,
+  clampInto,
+  distanceToPolyline,
+  grabAt,
+  inside,
+  moveBox,
+  resizeBox,
+  simplifyStroke,
+  strokeLength,
+  type Handle,
+} from "./groundEdit";
 import type { ColonyPolicy, ColonyRole } from "../types";
 
 /** これより引いて見ているときは、アリを点、お菓子を簡単な形で描く（会社規模で重くしないため）。 */
@@ -27,12 +41,18 @@ const crewDoing: Record<CrewAnt["mode"], string> = {
   carry: "完了したかけらを運搬",
 };
 
+/** chalk = 方針を書く（ドラッグで線・クリックで文字）、area = エリアを作る・動かす・大きさを変える。 */
+export type GroundTool = "chalk" | "area" | null;
+
 export interface SceneState {
   world: World;
   selected: string | null;
   actor: string;
-  draft: Point[];
-  tool: boolean;
+  tool: GroundTool;
+  /** PoC 画面（colony.html）でクリックして打つ線の途中の点。実タスクの画面では使わない。 */
+  draft?: Point[];
+  /** 選んだお菓子に書き換えられる吹き出しを出している。読むだけの吹き出しは重ねない。 */
+  hideFoodNotes?: boolean;
   /** 利用者ID → 巣の役職。アリの飾り（葉巻・ネクタイ・ヘルメット）に使う。 */
   roles?: Record<string, ColonyRole>;
   /** 利用者ID → 所属チームの紋章。寄ったときだけアリの頭上に出す。 */
@@ -51,7 +71,44 @@ interface Callbacks {
   canDragAnt?(owner: string): boolean;
   /** アリをお菓子の上へ落とした。 */
   dropAnt?(owner: string, food: string): void;
+  /** このお菓子をつかんで動かせるか。 */
+  canDragSweet?(id: string): boolean;
+  /** お菓子を動かした。to は新しい置き場所（エリアの内側に収めてある）。 */
+  moveSweet?(id: string, to: Point): void;
+  /** チョークで線を引いた。size はチョークの太さ（方針の Size）。 */
+  chalkLine?(points: Point[], size: number): void;
+  /** エリアを作る・動かす・大きさを変える権限があるか。 */
+  canEditAreas?(): boolean;
+  /** 地面に新しいエリアの枠を引いた（格子にそろえてある）。 */
+  drawArea?(box: Box): void;
+  /** エリアを動かした（delta あり）・大きさを変えた（delta なし）。 */
+  editArea?(id: string, box: Box, delta: Point | null): void;
+  /** その操作ができない理由を、すぐ利用者に知らせる。 */
+  notice?(text: string): void;
 }
+
+type Grab =
+  | { kind: "pan" }
+  | { kind: "ant"; owner: string }
+  | { kind: "sweet"; id: string; base: Point; from: Point; area: AreaFrame | null }
+  | { kind: "stroke"; points: Point[] }
+  | { kind: "rubber"; from: Point }
+  | { kind: "area"; area: AreaFrame; handle: Handle | "move"; from: Point; preview: Box; delta: Point; problem: string | null; clamp: "contents" | "min" | null };
+
+const resizeCursor: Record<Handle, string> = {
+  n: "ns-resize",
+  s: "ns-resize",
+  e: "ew-resize",
+  w: "ew-resize",
+  ne: "nesw-resize",
+  sw: "nesw-resize",
+  nw: "nwse-resize",
+  se: "nwse-resize",
+};
+const clampMessage = {
+  contents: "お菓子のあるところより小さくはできません。先にお菓子を動かしてください",
+  min: "エリアはお菓子を1つ置ける広さより小さくできません",
+};
 export const zoomLimit = { min: 0.25, max: 3.5 };
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 export function zoomAt(camera: Point, anchor: Point, oldZoom: number, newZoom: number): Point {
@@ -223,7 +280,11 @@ export function mountScene(
     frame = 0,
     last = 0,
     hover: string | null = null;
-  let drag: { id: number; start: Point; last: Point; moved: boolean; ant: string | null } | null = null;
+  let drag: { id: number; start: Point; last: Point; moved: boolean; grab: Grab } | null = null;
+  /** 地面の点に合わせて動かす DOM（名前を入れる吹き出しなど）。毎フレーム画面上の位置を渡す。 */
+  const trackers = new Set<(project: (p: Point) => Point, zoom: number) => void>();
+  let hoverArea: { area: AreaFrame; handle: Handle | "move" } | null = null;
+  const heldAnt = () => (drag?.moved && drag.grab.kind === "ant" ? drag.grab.owner : null);
   let active = true;
   /** 直前のフレームで描いたアリ（つかむための当たり判定）。 */
   let antSpots: { owner: string; p: Point }[] = [];
@@ -296,18 +357,45 @@ export function mountScene(
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? height : 1;
     setZoom(Math.exp(-clamp(e.deltaY * unit, -420, 420) * 0.00165), local(e));
   };
+  const areasOf = () => read().world.project?.areas ?? [];
+  /** チョークの太さ。書いたときの画面で同じ太さに見えるよう、倍率に合わせる（社長目線で書いた線は太く残る）。 */
+  const chalkSize = () => clamp(1 / (base * z), 0.5, 4);
+  /** 編集モードで、点のところにあるエリアの枠（辺・角・内側）。手前に描いたものを優先する。 */
+  function areaGrabAt(p: Point) {
+    const reach = 12 / (base * z);
+    const list = areasOf();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const handle = grabAt(list[i].box, p, reach);
+      if (handle) return { area: list[i], handle };
+    }
+    return null;
+  }
+  const areaOfFood = (id: string) => areasOf().find((a) => a.sweets.some((s) => s.id === id)) ?? null;
   const down = (e: PointerEvent) => {
     if (e.button !== 0 && e.button !== 1) return;
     const p = local(e);
+    const w = toWorld(p);
     canvas.focus({ preventScroll: true });
-    const grabbed = antAt(toWorld(p));
-    drag = {
-      id: e.pointerId,
-      start: p,
-      last: p,
-      moved: false,
-      ant: grabbed && !read().tool && cb.canDragAnt?.(grabbed) ? grabbed : null,
-    };
+    const tool = read().tool;
+    let grab: Grab = { kind: "pan" };
+    if (e.button === 1) {
+      // 中ボタンはどの道具を持っていても地図を動かす。
+    } else if (tool === "chalk") {
+      grab = { kind: "stroke", points: [w] };
+    } else if (tool === "area") {
+      const at = areaGrabAt(w);
+      if (at && cb.canEditAreas?.())
+        grab = { kind: "area", ...at, from: w, preview: at.area.box, delta: { x: 0, y: 0 }, problem: null, clamp: null };
+      else if (!at) grab = { kind: "rubber", from: w };
+    } else {
+      const owner = antAt(w);
+      const food = owner ? null : base * z >= 0.55 ? hit(w, Date.now()) : null;
+      const f = food ? read().world.foods.find((item) => item.id === food) : undefined;
+      if (owner && cb.canDragAnt?.(owner)) grab = { kind: "ant", owner };
+      else if (f && cb.canDragSweet?.(f.id))
+        grab = { kind: "sweet", id: f.id, base: { x: f.x, y: f.y }, from: w, area: areaOfFood(f.id) };
+    }
+    drag = { id: e.pointerId, start: p, last: p, moved: false, grab };
     canvas.setPointerCapture(e.pointerId);
   };
   const move = (e: PointerEvent) => {
@@ -316,55 +404,119 @@ export function mountScene(
     pointer = toWorld(p);
     if (drag?.id === e.pointerId) {
       if (distance(p, drag.start) > 4) drag.moved = true;
-      if (drag.moved && drag.ant) {
-        canvas.style.cursor = "grabbing";
-      } else if (drag.moved) {
+      const grab = drag.grab;
+      if (drag.moved && grab.kind === "pan") {
         cam = bounds({
           x: cam.x - (p.x - drag.last.x) / (z * base),
           y: cam.y - (p.y - drag.last.y) / (z * base),
         });
         goal = { ...cam };
         target = z;
-        canvas.style.cursor = "grabbing";
+      } else if (grab.kind === "stroke") {
+        const last = grab.points[grab.points.length - 1];
+        if (distance(last, pointer) > 3 / (base * z)) grab.points.push(pointer);
+      } else if (drag.moved && grab.kind === "area") {
+        const delta = { x: pointer.x - grab.from.x, y: pointer.y - grab.from.y };
+        const others = areasOf()
+          .filter((a) => a.id !== grab.area.id)
+          .map((a) => a.box);
+        let clampReason: "contents" | "min" | null = null;
+        if (grab.handle === "move") {
+          grab.preview = moveBox(grab.area.box, delta);
+          grab.delta = { x: grab.preview.x - grab.area.box.x, y: grab.preview.y - grab.area.box.y };
+        } else {
+          const sized = resizeBox(grab.area.box, grab.handle, delta, grab.area.contents);
+          grab.preview = sized.box;
+          clampReason = sized.blocked;
+        }
+        const problem = areaProblem(grab.preview, others);
+        // 止めた理由・置けない理由は、変わった瞬間に知らせる（離してから気づくのでは遅い）。
+        const reason = problem ?? (clampReason ? clampMessage[clampReason] : null);
+        if (reason && reason !== (grab.problem ?? (grab.clamp ? clampMessage[grab.clamp] : null))) cb.notice?.(reason);
+        grab.problem = problem;
+        grab.clamp = clampReason;
       }
+      canvas.style.cursor = drag.moved ? (grab.kind === "stroke" || grab.kind === "rubber" ? "crosshair" : "grabbing") : canvas.style.cursor;
       drag.last = p;
     } else {
-      hover = hit(pointer, Date.now());
-      const grab = antAt(pointer);
-      canvas.style.cursor = read().tool
-        ? "crosshair"
-        : hover || nearNest(pointer)
-          ? "pointer"
-          : grab && cb.canDragAnt?.(grab)
+      const tool = read().tool;
+      hover = tool ? null : hit(pointer, Date.now());
+      hoverArea = tool === "area" ? areaGrabAt(pointer) : null;
+      if (tool === "chalk") canvas.style.cursor = "crosshair";
+      else if (tool === "area")
+        canvas.style.cursor = hoverArea
+          ? cb.canEditAreas?.()
+            ? hoverArea.handle === "move"
+              ? "move"
+              : resizeCursor[hoverArea.handle]
+            : "not-allowed"
+          : "crosshair";
+      else {
+        const owner = antAt(pointer);
+        canvas.style.cursor =
+          owner && cb.canDragAnt?.(owner)
             ? "grab"
-            : "default";
+            : hover && base * z >= 0.55 && cb.canDragSweet?.(hover)
+              ? "grab"
+              : hover || nearNest(pointer)
+                ? "pointer"
+                : "default";
+      }
     }
   };
   const up = (e: PointerEvent) => {
     if (drag?.id !== e.pointerId) return;
-    const click = !drag.moved && e.button === 0;
-    const carried = drag.moved ? drag.ant : null;
+    const { grab, moved } = drag;
+    const click = !moved && e.button === 0;
     drag = null;
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-    canvas.style.cursor = read().tool ? "crosshair" : "grab";
-    if (carried) {
-      const food = hit(toWorld(local(e)), Date.now());
-      if (food) cb.dropAnt?.(carried, food);
+    canvas.style.cursor = read().tool ? "crosshair" : "default";
+    const w = toWorld(local(e));
+    if (moved && grab.kind === "ant") {
+      const food = hit(w, Date.now());
+      if (food) cb.dropAnt?.(grab.owner, food);
+      return;
+    }
+    if (moved && grab.kind === "sweet") {
+      const to = { x: grab.base.x + w.x - grab.from.x, y: grab.base.y + w.y - grab.from.y };
+      if (grab.area && !inside(grab.area.box, to)) {
+        cb.notice?.("お菓子は自分のエリアの中で動かしてください（別のエリアへは移せません）");
+        return;
+      }
+      cb.moveSweet?.(grab.id, grab.area ? clampInto(grab.area.box, to) : to);
+      return;
+    }
+    if (grab.kind === "stroke" && strokeLength(grab.points) > 14 / (base * z)) {
+      cb.chalkLine?.(simplifyStroke(grab.points, 1.5 / (base * z)), chalkSize());
+      return;
+    }
+    if (moved && grab.kind === "rubber") {
+      cb.drawArea?.(boxFromDrag(grab.from, w));
+      return;
+    }
+    if (moved && grab.kind === "area") {
+      if (grab.problem) {
+        cb.notice?.(grab.problem);
+        return;
+      }
+      const box = grab.preview;
+      const same = box.x === grab.area.box.x && box.y === grab.area.box.y && box.w === grab.area.box.w && box.h === grab.area.box.h;
+      if (!same) cb.editArea?.(grab.area.id, box, grab.handle === "move" ? grab.delta : null);
       return;
     }
     if (click) {
-      const p = toWorld(local(e));
-      const food = hit(p, Date.now());
-      if (!food && !read().tool && nearNest(p) && cb.enterNest) {
+      const food = hit(w, Date.now());
+      if (!food && !read().tool && nearNest(w) && cb.enterNest) {
         cb.enterNest();
         return;
       }
-      cb.pick(p, food);
+      if (read().tool === "area") return;
+      cb.pick(w, food);
     }
   };
   const cancel = () => {
     drag = null;
-    canvas.style.cursor = "grab";
+    canvas.style.cursor = "default";
   };
   const leave = () => {
     pointer = null;
@@ -429,9 +581,24 @@ export function mountScene(
       lastZoom = level;
       cb.zoom(level);
     }
-    const { world, selected, actor, draft, tool, roles: colonyRoles, emblems, policies, idle } = read(),
+    const { world, selected, actor, tool, roles: colonyRoles, emblems, policies, idle } = read(),
       now = Date.now(),
       t = time * 0.001;
+    // つかんで動かしている最中のエリア・お菓子は、離す前から中身ごと動いて見せる（置いた感を途切れさせない）。
+    const held = drag?.moved ? drag.grab : null;
+    const movingArea = held?.kind === "area" && held.handle === "move" ? held : null;
+    const carried = movingArea ? new Set(movingArea.area.sweets.map((s) => s.id)) : null;
+    const sweetHeld = held?.kind === "sweet" && pointer ? held : null;
+    const shiftOf = (foodId: string): Point | null =>
+      carried?.has(foodId)
+        ? movingArea!.delta
+        : sweetHeld?.id === foodId && pointer
+          ? { x: pointer.x - sweetHeld.from.x, y: pointer.y - sweetHeld.from.y }
+          : null;
+    const shifted = (foodId: string, p: Point): Point => {
+      const d = shiftOf(foodId);
+      return d ? { x: p.x + d.x, y: p.y + d.y } : p;
+    };
     const ants: AntAnchor[] = [];
     const spots: { owner: string; p: Point }[] = [];
     const look = (owner: string): Accessory => roleAccessory[colonyRoles?.[owner] ?? "member"];
@@ -456,7 +623,29 @@ export function mountScene(
       c.fillRect(cam.x - marginX, cam.y - marginY, marginX * 2, marginY * 2);
     }
     drawLandscape(c, inView, !world.project);
+    if (tool === "area") {
+      // エリアを編集するときだけ格子を出す。引いて見ているときは目を粗くする。
+      let step = GRID;
+      while (step * base * z < 9) step *= 2;
+      c.save();
+      c.strokeStyle = "#fff4d6";
+      c.globalAlpha = 0.32;
+      c.lineWidth = 1 / (base * z);
+      c.beginPath();
+      for (let x = Math.floor((cam.x - marginX) / step) * step; x < cam.x + marginX; x += step) {
+        c.moveTo(x, cam.y - marginY);
+        c.lineTo(x, cam.y + marginY);
+      }
+      for (let y = Math.floor((cam.y - marginY) / step) * step; y < cam.y + marginY; y += step) {
+        c.moveTo(cam.x - marginX, y);
+        c.lineTo(cam.x + marginX, y);
+      }
+      c.stroke();
+      c.restore();
+    }
     world.marks.forEach((m, i) => {
+      if (movingArea && m.team === movingArea.area.id)
+        m = { ...m, points: m.points.map((q) => ({ x: q.x + movingArea.delta.x, y: q.y + movingArea.delta.y })) };
       const macro = clamp((0.76 - z) / 0.2, 0, 1);
       const color = m.team
         ? i % 2
@@ -635,7 +824,7 @@ export function mountScene(
       for (const a of crew) {
         const food = foodById.get(a.food);
         if (!food) continue;
-        const entry = traffic.get(a.food) ?? { p: { x: food.x, y: food.y }, n: 0 };
+        const entry = traffic.get(a.food) ?? { p: shifted(a.food, { x: food.x, y: food.y }), n: 0 };
         entry.n += 1;
         traffic.set(a.food, entry);
       }
@@ -676,7 +865,9 @@ export function mountScene(
         where = paused && !world.project ? positionAt(paused, now) : null;
       worker(r.id, where ? { x: where.x - 38, y: where.y + 7 } : r.point, r.id === "yui" ? -1 : 1, "idle");
     }
-    const positions = world.foods.map((f) => ({ f, p: positionAt(f, now) })).sort((a, b) => a.p.y - b.p.y);
+    const positions = world.foods
+      .map((f) => ({ f, p: shifted(f.id, positionAt(f, now)) }))
+      .sort((a, b) => a.p.y - b.p.y);
     for (const { f, p } of positions) {
       const active = f.since !== null,
         chosen = selected === f.id,
@@ -750,7 +941,8 @@ export function mountScene(
         show = chosen || over || z > 1.48,
         bar = show || z > 0.8;
       if (bar) {
-        const y = f.kind === "lollipop" ? -113 * (f.piece ? 0.72 : 1) : f.kind === "chocolate" ? -69 : -54;
+        // 板チョコは割る前から大きいので、期日の札は板の上に出す。
+        const y = f.kind === "lollipop" ? -113 * (f.piece ? 0.72 : 1) : f.kind === "chocolate" ? -82 : f.kind === "bonbon" ? -60 : -54;
         if (show || d.risk) pill(c, (d.risk ? "!  " : "") + d.label, 0, y, d.risk);
         c.fillStyle = "#f9e5b7";
         c.beginPath();
@@ -763,14 +955,16 @@ export function mountScene(
         c.textAlign = "center";
         c.font = 'bold 11px "Yu Gothic UI",sans-serif';
         c.fillStyle = "#53352d";
-        c.fillText(f.name, 0, 29);
+        c.fillText(f.name, 0, f.kind === "chocolate" ? 56 : f.kind === "bonbon" ? 40 : 29);
       }
       c.restore();
     }
     if (crew) {
       const dots: Point[] = [],
         mine: Point[] = [];
-      for (const a of crew) {
+      for (const raw of crew) {
+        const offset = shiftOf(raw.food);
+        const a = offset ? { ...raw, point: { x: raw.point.x + offset.x, y: raw.point.y + offset.y } } : raw;
         let p = a.point,
           face: number = a.face,
           mode: "walk" | "carry" | "pull" | "idle" = "pull",
@@ -805,7 +999,7 @@ export function mountScene(
           c.stroke();
           c.restore();
         }
-        if (drag?.ant === a.owner && drag.moved) continue;
+        if (heldAnt() === a.owner) continue;
         ant(c, p.x, p.y, face, phase, mode, look(a.owner), 0.95);
         spots.push({ owner: a.owner, p });
         badges(a.owner, p);
@@ -837,7 +1031,7 @@ export function mountScene(
     if (world.project && idle?.length && !far) {
       const list = idle.slice(0, 40);
       list.forEach((owner, i) => {
-        if (drag?.ant === owner && drag.moved) return;
+        if (heldAnt() === owner) return;
         const angle = (i / list.length) * Math.PI * 2 + 0.4;
         const ring = 92 + (i % 2) * 22;
         const p = { x: nest.x + Math.cos(angle) * ring * 1.3, y: nest.y + Math.sin(angle) * ring * 0.55 + 10 };
@@ -850,7 +1044,8 @@ export function mountScene(
       });
     }
     // つかんでいるアリ
-    if (drag?.ant && drag.moved && pointer) {
+    const holding = heldAnt();
+    if (holding && pointer) {
       c.save();
       c.globalAlpha = 0.25;
       c.fillStyle = "#000";
@@ -858,7 +1053,7 @@ export function mountScene(
       c.ellipse(pointer.x, pointer.y + 12, 15, 4, 0, 0, Math.PI * 2);
       c.fill();
       c.restore();
-      ant(c, pointer.x, pointer.y - 6, 1, t * 16, "walk", look(drag.ant), 1.1);
+      ant(c, pointer.x, pointer.y - 6, 1, t * 16, "walk", look(holding), 1.1);
     }
     antSpots = spots;
     for (const e of world.events) {
@@ -880,7 +1075,9 @@ export function mountScene(
       }
       c.restore();
     }
-    if (tool && pointer) {
+    const px = 1 / (base * z);
+    const { draft } = read();
+    if (draft && tool && pointer) {
       chalk(c, [...draft, pointer], false, "#603f32", false);
       for (const p of [...draft, pointer]) {
         c.beginPath();
@@ -892,6 +1089,97 @@ export function mountScene(
         c.stroke();
       }
     }
+    // 引いている途中のチョークの線。書き終えたものと同じ見た目にする。
+    const stroke = drag?.grab.kind === "stroke" ? drag.grab.points : null;
+    if (stroke && stroke.length > 1) {
+      const points = stroke;
+      c.save();
+      c.globalAlpha = 0.85;
+      c.strokeStyle = "#fffaf0";
+      c.lineCap = "round";
+      c.lineJoin = "round";
+      c.lineWidth = 7 * chalkSize();
+      c.beginPath();
+      points.forEach((q, i) => (i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y)));
+      c.stroke();
+      c.restore();
+    }
+    const frameBox = (box: Box, color: string, dash: number[], fill?: string) => {
+      c.save();
+      if (fill) {
+        c.fillStyle = fill;
+        c.fillRect(box.x, box.y, box.w, box.h);
+      }
+      c.strokeStyle = color;
+      c.lineWidth = 2.5 * px;
+      c.setLineDash(dash.map((d) => d * px));
+      c.strokeRect(box.x, box.y, box.w, box.h);
+      c.restore();
+    };
+    const label = (text: string, x: number, y: number, warn: boolean, maxWidth = Infinity) => {
+      c.save();
+      c.font = `bold ${13 * px}px "Yu Gothic UI",sans-serif`;
+      // 隣のエリアの札と重ならないよう、枠の幅に収まらない名前は末尾を「…」にする。
+      let shown = text;
+      while (shown.length > 1 && c.measureText(shown).width + 18 * px > maxWidth) shown = shown.slice(0, -2) + "…";
+      text = shown;
+      const w = c.measureText(text).width + 18 * px;
+      c.fillStyle = warn ? "#7d2f22ee" : "#2f1c10dd";
+      c.beginPath();
+      c.roundRect(x, y - 20 * px, w, 26 * px, 8 * px);
+      c.fill();
+      c.fillStyle = warn ? "#ffe3d6" : "#ffe9bf";
+      c.textAlign = "left";
+      c.fillText(text, x + 9 * px, y - 2 * px);
+      c.restore();
+    };
+    if (tool === "area") {
+      // 枠の角をつかめることが分かるように、編集できるエリアには角の印を出す。
+      const editable = !!cb.canEditAreas?.();
+      for (const area of areasOf()) {
+        if (!inView(area.box.x + area.box.w / 2, area.box.y + area.box.h / 2, area.box.w + area.box.h)) continue;
+        const hot = hoverArea?.area.id === area.id;
+        frameBox(area.box, hot ? "#2f7d6f" : "#fff6e0", hot ? [] : [8, 6]);
+        // 編集しているあいだは、どの倍率でもエリアの名前を出しておく（2026-11-28 社長要望）。
+        const moving = held?.kind === "area" && held.area.id === area.id ? held.preview : area.box;
+        label(area.name, moving.x + 16 * px, moving.y - 8 * px, false, moving.w - 24 * px);
+        if (!editable) continue;
+        const r = (hot ? 7 : 5) * px;
+        c.save();
+        c.fillStyle = "#fffaf0";
+        c.strokeStyle = "#2f7d6f";
+        c.lineWidth = 2 * px;
+        for (const [hx, hy] of [
+          [0, 0],
+          [0.5, 0],
+          [1, 0],
+          [1, 0.5],
+          [1, 1],
+          [0.5, 1],
+          [0, 1],
+          [0, 0.5],
+        ]) {
+          c.beginPath();
+          c.rect(area.box.x + area.box.w * hx - r, area.box.y + area.box.h * hy - r, r * 2, r * 2);
+          c.fill();
+          c.stroke();
+        }
+        c.restore();
+      }
+    }
+    if (held?.kind === "rubber" && pointer) {
+      const box = boxFromDrag(held.from, pointer);
+      const problem = areaProblem(box, areasOf().map((a) => a.box));
+      frameBox(box, problem ? "#b8432f" : "#2f7d6f", [10, 6], problem ? "#b8432f22" : "#2f7d6f1c");
+      label(problem ?? `新しいエリア ${box.w / GRID} × ${box.h / GRID} マス`, box.x, box.y - 8 * px, !!problem);
+    }
+    if (held?.kind === "area") {
+      const reason = held.problem ?? (held.clamp ? clampMessage[held.clamp] : null);
+      if (held.clamp === "contents" && held.area.contents)
+        frameBox(held.area.contents, "#b8432f", [5, 4], "#b8432f18");
+      frameBox(held.preview, held.problem ? "#b8432f" : "#2f7d6f", [], held.problem ? "#b8432f1c" : undefined);
+      if (reason) label(reason, held.preview.x, held.preview.y - 8 * px, true);
+    }
     const project = (p: Point) => ({
       x: width / 2 + (p.x - cam.x) * base * z,
       y: height / 2 + (p.y - cam.y) * base * z,
@@ -899,15 +1187,17 @@ export function mountScene(
     annotations.render({
       world,
       now,
-      zoom: tool && z > 1 ? 1 : z,
+      // エリアを編集するあいだは区画の札を出さない（名前は枠の上に出す）。チョークのあいだは吹き出しを出さない。
+      zoom: tool === "area" ? 1 : tool && z > 1 ? 1 : z,
       width,
       height,
       project,
       ants,
-      foods: positions,
+      foods: read().hideFoodNotes ? [] : positions,
       selected,
       aim: screenAim ?? { x: width / 2, y: height / 2 },
     });
+    for (const track of trackers) track(project, z);
     frame = requestAnimationFrame(render);
   }
   frame = requestAnimationFrame(render);
@@ -945,8 +1235,21 @@ export function mountScene(
     screenAt(p: Point) {
       return { x: width / 2 + (p.x - cam.x) * base * z, y: height / 2 + (p.y - cam.y) * base * z };
     },
+    /** 地面の点に DOM を合わせる。毎フレーム呼ぶ。戻り値で外す。 */
+    track(fn: (project: (p: Point) => Point, zoom: number) => void) {
+      trackers.add(fn);
+      return () => {
+        trackers.delete(fn);
+      };
+    },
+    /** その点を囲んでいるエリアの枠。 */
+    frameAt(p: Point) {
+      return areasOf().find((area) => inside(area.box, p)) ?? null;
+    },
     /** その点を囲んでいるエリア（一番上のタスク）の ID。 */
     areaAt(p: Point) {
+      const frame = areasOf().find((area) => inside(area.box, p));
+      if (frame) return frame.id;
       for (const mark of read().world.marks) {
         if (!mark.team || mark.points.length < 3) continue;
         const xs = mark.points.map((q) => q.x),
@@ -958,7 +1261,11 @@ export function mountScene(
     },
     policyAt(p: Point) {
       for (const policy of read().policies ?? []) {
-        if (policy.Kind !== "text") continue;
+        if (policy.Kind === "line") {
+          const line = policy.Points.map(([x, y]) => ({ x, y }));
+          if (distanceToPolyline(p, line) < 3.5 * policy.Size + 8 / (base * z)) return policy.Id;
+          continue;
+        }
         const size = 46 * policy.Size;
         c.font = `700 ${size}px serif`;
         const w = c.measureText(policy.Text).width;
@@ -1007,6 +1314,17 @@ export function mountScene(
     focus(p: Point) {
       target = Math.max(target, 1.45);
       goal = bounds({ ...p });
+    },
+    /** 選んだものを見せる。引いて見ていれば寄り、寄っていれば画面の端にあるときだけ動かす。 */
+    reveal(p: Point) {
+      screenAim = null;
+      if (target < 1.3) {
+        target = 1.45;
+        goal = bounds({ ...p });
+        return;
+      }
+      const s = { x: width / 2 + (p.x - cam.x) * base * z, y: height / 2 + (p.y - cam.y) * base * z };
+      if (s.x < 120 || s.x > width - 120 || s.y < 100 || s.y > height - 160) goal = bounds({ ...p });
     },
     destroy() {
       cancelAnimationFrame(frame);

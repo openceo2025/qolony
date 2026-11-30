@@ -1,5 +1,6 @@
 import { actualMH, areaProgress, clamp, deadline, detailOf, distance, fieldCrew, sweets } from "./model";
 import type { Food, Point, World } from "./model";
+import { paceGap, paceParts, paceText, type Pace } from "./liveModel";
 
 type Box = { x: number; y: number; w: number; h: number };
 type Note = {
@@ -11,6 +12,8 @@ type Note = {
   box: Box;
   alpha: number;
   percent?: number | null;
+  /** 予定と実際。あれば円グラフを、予定どおり・先・不足で塗り分ける。 */
+  pace?: Pace;
   caption?: string;
   tone?: string;
 };
@@ -35,6 +38,7 @@ export const roamingProfiles = ["sora", "hana", "aoi", "ritsu", "nao", "mei", "r
 for (const member of fieldCrew)
   profiles[member.id] = [member.name, "従業員", member.code, member.years + "年目", member.overtime];
 const ns = "http://www.w3.org/2000/svg";
+const PACE_ROW = "進み具合";
 const reveal = (zoom: number, threshold: number) => clamp((zoom - threshold) / 0.1, 0, 1);
 const mh = (value: number) => value.toLocaleString("ja-JP", { maximumFractionDigits: 2 }) + " MH";
 interface Frame {
@@ -148,6 +152,8 @@ function notesFor(
           });
         continue;
       }
+      // 名前を入れる前のエリア（まだ保存していない）には、進み具合の札を出さない。
+      if (world.project && !m.summary) continue;
       const center = pts.reduce((p, v) => ({ x: p.x + v.x / pts.length, y: p.y + v.y / pts.length }), {
         x: 0,
         y: 0,
@@ -167,14 +173,18 @@ function notesFor(
       const regionHeight = Math.max(...pts.map((p) => p.y)) - Math.min(...pts.map((p) => p.y));
       const above = center.y < project({ x: 0, y: 0 }).y;
       const cardWidth = 188;
+      const pace: Pace | undefined =
+        data.percent !== null && data.planned !== undefined ? { actual: data.percent, planned: data.planned } : undefined;
+      // 予定との差を1行足す分だけ高くする。
+      const cardHeight = pace ? 62 : 51;
       const box = outer
         ? {
             x: anchor.x - cardWidth / 2,
-            y: above ? anchor.y - regionHeight * 0.4 - 54 : anchor.y + regionHeight * 0.38,
+            y: above ? anchor.y - regionHeight * 0.4 - cardHeight - 3 : anchor.y + regionHeight * 0.38,
             w: cardWidth,
-            h: 51,
+            h: cardHeight,
           }
-        : { x: anchor.x + (left ? -reach - cardWidth : reach), y: anchor.y + 24, w: cardWidth, h: 51 };
+        : { x: anchor.x + (left ? -reach - cardWidth : reach), y: anchor.y + 24, w: cardWidth, h: cardHeight };
       add({
         id: "area-" + m.id,
         kind: "area",
@@ -182,8 +192,10 @@ function notesFor(
         value: data.percent === null ? "—" : data.percent + "%",
         anchor,
         percent: data.percent,
+        pace,
         caption: world.project?.crew
-          ? `かけら ${data.count} · 食べている ${data.active} · 運んだ ${data.completed}`
+          ? (pace ? `予定 ${Math.round(pace.planned)}% · ${paceGap(pace)}\n` : "") +
+            `かけら ${data.count} · 食べている ${data.active} · 運んだ ${data.completed}`
           : data.count
             ? `仕事 ${data.count}件 · 運搬中 ${data.active} · 納品 ${data.completed}`
             : "仕事 0件",
@@ -195,7 +207,9 @@ function notesFor(
     return notes;
   }
   if (z <= 1.32) return notes;
+  // 名前を入れる前のお菓子は、入力欄の吹き出しを別に出すので、ここでは扱わない。
   const visibleFoods = frame.foods
+    .filter(({ f }) => !f.draft)
     .map(({ f, p }) => ({ f, anchor: project({ x: p.x, y: p.y - (f.kind === "lollipop" ? 44 : 11) }) }))
     .filter((v) => exposed(v.anchor));
   const visibleAnts = frame.ants
@@ -220,10 +234,13 @@ function notesFor(
     p: Point,
     right: boolean,
     fields: [string, string, number][],
+    pace?: Pace,
   ) => {
     const rows = fields.filter((f) => z > f[2]);
     const w = kind === "food" ? 162 : 128;
-    const heights = rows.map(([, value]) => {
+    const heights = rows.map(([label, value]) => {
+      // 進み具合の行は左に円グラフ、下に実際と予定の数字を出す。
+      if (pace && label === PACE_ROW) return 56;
       const lines = Math.ceil(value.length / Math.floor((w - 20) / 13));
       return Math.max(41, 24 + 16 * (world.project ? Math.min(3, lines) : lines));
     });
@@ -241,6 +258,9 @@ function notesFor(
         anchor: p,
         box: { x: p.x + (right ? reach : -reach - w), y, w, h: heights[i] },
         alpha: reveal(z, threshold),
+        ...(pace && label === PACE_ROW
+          ? { pace, caption: `実際 ${Math.round(pace.actual)}% · 予定 ${Math.round(pace.planned)}%` }
+          : {}),
       });
       y += heights[i] + 5;
     });
@@ -257,6 +277,7 @@ function notesFor(
         ? [
             // 実タスクのお菓子は、寄るほど少しずつ情報を足す。細かい中身はタスク詳細で見る。
             ["件名", f.name, 1.32],
+            ...(f.pace ? [[PACE_ROW, paceText(f.pace), 1.4] as [string, string, number]] : []),
             ["かけら", `残り ${f.bits.leaves - f.bits.done} / ${f.bits.leaves}（${sweets[f.kind]}）`, 1.49],
             ["食べている", f.bits.active ? f.bits.active + " かけら" : "なし", 1.62],
             ["期日", deadline(f, now).label, 1.75],
@@ -281,6 +302,7 @@ function notesFor(
             ["課題", d.issue, 1.89],
             ["期限", deadline(f, now).label, 2.33],
           ],
+      f.pace,
     );
   }
   if (focusAnt) {
@@ -399,9 +421,19 @@ export function mapAnnotations(root: HTMLDivElement) {
       e.card.style.setProperty("--ink", ink);
       if (n.kind === "area") {
         e.card.style.setProperty("--angle", (n.percent ?? 0) * 3.6 + "deg");
-        e.card.title = frame.world.project
-          ? "WBSのルートタスクの進捗"
-          : "エリアに置かれた仕事の見積MHで重み付けした進捗";
+        e.card.title = n.pace
+          ? "円グラフ: 緑 = 予定どおり進んだ分 / 青 = 予定より先に進んだ分 / 赤 = 予定に足りない分 / 薄い色 = これから。予定は今日の終わりまでに進んでいるはずの量（稼働日で数える）"
+          : frame.world.project
+            ? "WBSのルートタスクの進捗"
+            : "エリアに置かれた仕事の見積MHで重み付けした進捗";
+      }
+      // 予定どおり進んだ分（緑）→ 先に進んだ分（青）か足りない分（赤）→ これから（薄い色）の順に塗る。
+      const parts = n.pace ? paceParts(n.pace) : null;
+      e.card.classList.toggle("with-pace", !!parts);
+      if (parts) {
+        e.card.style.setProperty("--pace-a", (parts.done * 3.6).toFixed(1) + "deg");
+        e.card.style.setProperty("--pace-b", ((parts.done + parts.ahead + parts.behind) * 3.6).toFixed(1) + "deg");
+        e.card.style.setProperty("--pace-mid", parts.ahead > 0 ? "var(--pace-ahead)" : "var(--pace-behind)");
       }
       const end = { x: clamp(p.x, x, x + w), y: clamp(p.y, y + 6, y + h - 6) };
       if (p.x > x && p.x < x + w) end.y = p.y < y ? y : y + h;

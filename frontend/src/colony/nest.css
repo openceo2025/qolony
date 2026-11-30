@@ -458,16 +458,298 @@
   font-weight: 700;
 }
 .colony .floating-form input,
-.colony .center-card input {
+.colony .center-card input,
+.colony .ground-bubble input {
   padding: 6px 8px;
   border: 1px solid #c9a777;
   border-radius: 7px;
   background: #fff;
+  /* 入力欄は枠の幅に収める。date 欄は既定の幅が広く、そのままだと右へはみ出していた。 */
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
 }
-.colony .floating-form .form-row {
+.colony .floating-form label,
+.colony .center-card label,
+.colony .ground-bubble label {
+  min-width: 0;
+}
+.colony .floating-form .form-row,
+.colony .ground-bubble .form-row {
   display: grid;
-  grid-template-columns: 1fr 1.4fr;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
   gap: 6px;
+}
+.colony .floating-form .actions,
+.colony .center-card .actions,
+.colony .ground-bubble .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 地面のお菓子・枠の横に出る吹き出し。地図を動かしても対象についていく（GroundBubble）。 */
+.colony .ground-bubble {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 6;
+  visibility: hidden;
+  width: 268px;
+  box-sizing: border-box;
+  display: grid;
+  gap: 7px;
+  padding: 11px 12px 12px;
+  background: #fffaed;
+  color: #43322c;
+  border: 2px solid #885239;
+  border-radius: 12px;
+  box-shadow:
+    0 4px 0 #6f452733,
+    0 12px 26px #2b1a0e44;
+  will-change: transform;
+}
+.colony .ground-bubble::before {
+  /* 対象を指すしっぽ。--tail は吹き出しの上端からの高さ。 */
+  content: "";
+  position: absolute;
+  top: calc(var(--tail, 40px) - 9px);
+  width: 14px;
+  height: 14px;
+  background: #fffaed;
+  border: 2px solid #885239;
+  transform: rotate(45deg);
+}
+.colony .ground-bubble[data-side="right"]::before {
+  left: -9px;
+  border-top: 0;
+  border-right: 0;
+}
+.colony .ground-bubble[data-side="left"]::before {
+  right: -9px;
+  border-bottom: 0;
+  border-left: 0;
+}
+.colony .ground-bubble.area-bubble {
+  border-color: #2f7d6f;
+}
+.colony .ground-bubble.area-bubble::before {
+  border-color: #2f7d6f;
+}
+.colony .ground-bubble p {
+  margin: 0;
+}
+.colony .ground-bubble .bubble-lead {
+  font-size: 13px;
+}
+.colony .ground-bubble .bubble-ask {
+  font-size: 11px;
+  font-weight: 700;
+  color: #885239;
+}
+.colony .ground-bubble.area-bubble .bubble-ask {
+  color: #2f7d6f;
+}
+.colony .ground-bubble label {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 700;
+}
+/* 選んだお菓子の吹き出し。欄は文字のように見せ、押すとそのまま書ける（保存ボタンは置かない）。 */
+.colony .ground-bubble.sweet-card {
+  width: 316px;
+  max-height: calc(100% - 120px);
+  overflow-y: auto;
+  gap: 8px;
+}
+.colony .sweet-card .inline-field {
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 3px 6px;
+  color: inherit;
+}
+.colony .sweet-card .inline-field:hover:not(:disabled) {
+  border-color: #e2c79c;
+  background: #fffdf6;
+}
+.colony .sweet-card .inline-field:focus {
+  outline: none;
+  border-color: #885239;
+  background: #fff;
+}
+.colony .sweet-card .inline-field:disabled {
+  color: inherit;
+  opacity: 1;
+}
+.colony .sweet-card .card-head {
+  display: grid;
+  gap: 1px;
+}
+.colony .sweet-card .card-head small {
+  font-size: 10px;
+  font-weight: 700;
+  color: #885239;
+  letter-spacing: 0.04em;
+  padding-left: 7px;
+}
+.colony .sweet-card .card-name {
+  font-size: 16px;
+  font-weight: 700;
+}
+.colony .sweet-card .card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #6d5443;
+}
+.colony .sweet-card .card-meta label {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.colony .sweet-card .card-mh {
+  width: 64px;
+}
+.colony .sweet-card .card-due {
+  width: 136px;
+}
+.colony .pace-pie {
+  display: inline-block;
+  flex: none;
+  border-radius: 50%;
+  background: conic-gradient(
+    var(--pace-done) 0 var(--pace-a),
+    var(--pace-mid) var(--pace-a) var(--pace-b),
+    var(--pace-rest) var(--pace-b) 360deg
+  );
+  box-shadow: inset 0 0 0 1px #00000018;
+}
+.colony .sweet-card .card-pace {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: #f4ecdb;
+}
+.colony .sweet-card .card-pace.behind {
+  background: #fbe6e0;
+}
+.colony .sweet-card .card-pace.ahead {
+  background: #e3eef8;
+}
+.colony .sweet-card .card-pace span {
+  display: grid;
+  line-height: 1.25;
+}
+.colony .sweet-card .card-pace b {
+  font-size: 12.5px;
+  color: #43322c;
+}
+.colony .sweet-card .card-pace small {
+  font-size: 10.5px;
+  color: #6f5a46;
+}
+.colony .sweet-card .card-pieces-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #6d5443;
+  border-top: 1px dashed #e2c79c;
+  padding-top: 7px;
+}
+.colony .sweet-card .piece-split {
+  border: 1px solid #885239;
+  background: #fff4dd;
+  color: #6e3420;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.colony .sweet-card .piece-split:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.colony .sweet-card .pieces,
+.colony .sweet-card .pieces ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+.colony .sweet-card .pieces ul {
+  padding-left: 18px;
+  margin-top: 3px;
+}
+.colony .sweet-card .piece-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 52px 22px 44px;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.colony .sweet-card .piece-row .unit {
+  font-size: 10px;
+  color: #8b7560;
+}
+.colony .sweet-card .piece-mh {
+  text-align: right;
+}
+.colony .sweet-card .piece-state {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid #885239;
+  background: #fff;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+}
+.colony .sweet-card .piece-active .piece-state {
+  background: conic-gradient(#d7843f 0 50%, #fff 0);
+}
+.colony .sweet-card .piece-done .piece-state {
+  background: #4d9774;
+  border-color: #4d9774;
+}
+.colony .sweet-card .piece-state:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+.colony .sweet-card .piece-done > .piece-row .piece-name {
+  text-decoration: line-through;
+  color: #8b7560;
+}
+.colony .sweet-card .card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.colony .map-hint.tool-hint {
+  /* 道具を持っているあいだは、何ができるかをはっきり出す。 */
+  background: #2f7d6fee;
+  color: #f4fff9;
+  text-shadow: none;
+  padding: 5px 12px;
+  border-radius: 999px;
+  white-space: normal;
+  max-width: calc(100% - 32px);
+  text-align: center;
 }
 .colony .drop-form .dropped {
   position: absolute;
@@ -543,5 +825,235 @@
   }
   .colony .map-nav {
     bottom: 84px;
+  }
+}
+
+/* 成果の順位表（巣の中）。引くとチーム同士、寄ると部屋の中。 */
+.colony .nest-board {
+  position: absolute;
+  left: 24px;
+  top: 92px;
+  z-index: 4;
+  width: min(300px, calc(100% - 48px));
+  max-height: calc(100% - 220px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  background: linear-gradient(#fffaf0f5, #f7ead2f5);
+  border: 2px solid #a8743f;
+  border-radius: 14px;
+  box-shadow:
+    0 5px 0 #6f452744,
+    0 12px 28px #2b1a0e55;
+  padding: 10px 12px 10px;
+  display: grid;
+  gap: 8px;
+}
+.colony .nest-board.folded {
+  gap: 0;
+}
+.colony .board-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.colony .board-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: #3c2418;
+}
+.colony .board-head small {
+  font-size: 10.5px;
+  color: #7a5c43;
+}
+.colony .board-head .tool-btn {
+  flex: none;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+.colony .board-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+}
+.colony .board-metrics button {
+  border: 1px solid #d9c3a0;
+  background: #fff;
+  border-radius: 7px;
+  padding: 5px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #6f5340;
+  white-space: nowrap;
+}
+.colony .board-metrics button.on {
+  background: #6f4527;
+  border-color: #6f4527;
+  color: #ffe9bf;
+}
+.colony .board-period {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #7a5c43;
+}
+.colony .board-period select {
+  font-size: 11.5px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid #d9c3a0;
+  background: #fff;
+}
+.colony .board-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+.colony .board-rows button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: #fff;
+  border: 1px solid #ead8b8;
+  border-radius: 9px;
+  padding: 4px 8px 4px 4px;
+  text-align: left;
+  font-size: 12px;
+}
+.colony .board-rows li.self button {
+  border-color: #2f7d6f;
+  background: #eef7f3;
+}
+.colony .board-rows li.muted {
+  font-size: 11px;
+  color: #8b7560;
+  padding: 4px;
+}
+.colony .board-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+  color: #43322c;
+}
+.colony .board-name em {
+  font-style: normal;
+  font-size: 10px;
+  color: #2f7d6f;
+}
+.colony .board-value {
+  display: grid;
+  justify-items: end;
+  line-height: 1.15;
+}
+.colony .board-value b {
+  font-variant-numeric: tabular-nums;
+  color: #3c2418;
+}
+.colony .board-value small {
+  font-size: 9.5px;
+  color: #8b7560;
+  white-space: nowrap;
+}
+.colony .board-foot {
+  margin: 0;
+  font-size: 10.5px;
+  color: #7a5c43;
+}
+.colony .rank-medal {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font:
+    800 11px "Segoe UI",
+    sans-serif;
+  background: #8a6a4c;
+  color: #fff1d6;
+}
+.colony .rank-medal.r1 {
+  background: #e9bb3f;
+  color: #3a2412;
+}
+.colony .rank-medal.r2 {
+  background: #c9cfd4;
+  color: #3a2412;
+}
+.colony .rank-medal.r3 {
+  background: #cf8f52;
+  color: #3a2412;
+}
+
+/* カードの4つの数字 */
+.colony .four-metrics {
+  display: grid;
+  gap: 4px;
+}
+.colony .four-metrics > small,
+.colony .nest-list-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #7a5c43;
+}
+.colony .four-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+}
+.colony .metric-cell {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 0 6px;
+  background: #fff;
+  border: 1px solid #ead8b8;
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+.colony .metric-cell.chosen {
+  border-color: #6f4527;
+  box-shadow: inset 0 0 0 1px #6f4527;
+}
+.colony .metric-cell small {
+  grid-column: 1 / -1;
+  font-size: 10px;
+  color: #8b7560;
+}
+.colony .metric-cell b {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: #3c2418;
+}
+.colony .metric-cell em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 800;
+  color: #2f7d6f;
+}
+.colony .nest-chip .chip-rank {
+  margin-left: 2px;
+  font-size: 10px;
+  color: #2f7d6f;
+}
+.colony .nest-members button {
+  display: flex;
+}
+.colony .nest-members button > span:not(.rank-medal) {
+  flex: 1;
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .colony .nest-board {
+    top: auto;
+    bottom: 104px;
+    max-height: 40%;
   }
 }

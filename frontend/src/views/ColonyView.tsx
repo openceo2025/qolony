@@ -4,16 +4,29 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { Icon } from "../colony/Icon";
 import { candy } from "../colony/art";
-import { buildProjectColony, colonyCanEdit } from "../colony/liveModel";
+import { areaProblem, clampInto } from "../colony/groundEdit";
+import { buildProjectColony, colonyCanEdit, draftFood, planSplit, type SweetKind } from "../colony/liveModel";
 import { nest, positionAt } from "../colony/model";
-import type { Kind, Point, WorldEvent } from "../colony/model";
+import type { Box, Kind, Mark, Point, WorldEvent } from "../colony/model";
 import { ROOT_ROOM, NURSERY_ROOM, STORAGE_ROOM, canDigBelow, canEditRoom, layoutNest, roleLabel, sweetSizeLabel } from "../colony/nestModel";
-import { mountNest, type NestSceneState } from "../colony/nestScene";
-import { mountScene } from "../colony/scene";
+import { mountNest, type NestLevel, type NestSceneState } from "../colony/nestScene";
+import { nestScores, periodOptions } from "../colony/achievementView";
+import { mountScene, type SceneState } from "../colony/scene";
 import { formatDisplayText } from "../lib/displayText";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
-import type { ActiveTimer, ColonyRole, MemberView, Project, Task, User } from "../types";
-import { AntCard, RoomCard, StoreCard, lastOf } from "./ColonyNestCards";
+import type {
+  ActiveTimer,
+  ColonyKeep,
+  ColonyMetric,
+  ColonyPlacement,
+  ColonyRole,
+  MemberView,
+  Project,
+  Task,
+  User,
+} from "../types";
+import { AntCard, NestBoard, RoomCard, StoreCard, lastOf } from "./ColonyNestCards";
+import { GroundBubble, SweetCard, type SceneApi } from "./ColonySweetCard";
 import "../colony/style.css";
 import "../colony/nest.css";
 
@@ -31,6 +44,8 @@ interface Props {
   users: User[];
   members: MemberView[];
   project: Project | undefined;
+  /** 休日（YYYY-MM-DD）。巣の外の「予定ではここまで進んでいるはず」を稼働日で数える。 */
+  holidays?: string[];
   user: User | undefined;
   timer: ActiveTimer | null;
   selectedId: string | null;
@@ -43,6 +58,7 @@ interface Props {
   onSaveMemo: (id: string, memo: string) => Promise<boolean>;
   onSaveEstimate: (id: string, minutes: number) => Promise<boolean>;
   onSaveDue: (id: string, date: string) => Promise<boolean>;
+  onRename: (id: string, name: string) => Promise<boolean>;
   onCreate: (draft: ColonyTaskDraft) => Promise<boolean>;
   onRefresh: () => void;
 }
@@ -88,13 +104,28 @@ function SweetIcon({ kind, size = 46 }: { kind: Kind; size?: number }) {
 
 type NestPanel = { kind: "ant"; id: string } | { kind: "room"; id: string } | null;
 type Overlay =
-  | { kind: "drop"; area: string; size: number; screen: Point }
   | { kind: "chalk"; world: Point; screen: Point }
   | { kind: "erase"; policy: string; screen: Point }
-  | { kind: "area" }
   | { kind: "assign"; owner: string; food: string; options: Task[] }
   | { kind: "dig"; parent: string }
   | null;
+/** 落としたばかりのお菓子。保存が返ってきて実物が地図に出るまで、落とした場所にそのまま描く。 */
+interface DraftSweet {
+  id: string;
+  area: string;
+  size: number;
+  point: Point;
+  /** 保存できたタスク。実物が地図に出たら下書きを消す。 */
+  savedId?: string;
+}
+/** 地面に引いたばかりのエリアの枠。名前を入れて保存するまで、その場に描く。 */
+interface DraftArea {
+  box: Box;
+  savedId?: string;
+}
+const draftAreaId = "draft-area";
+const spotOf = (box: Box): ColonyPlacement => ({ X: box.x, Y: box.y, W: box.w, H: box.h });
+const pointSpot = (p: Point): ColonyPlacement => ({ X: p.x, Y: p.y, W: null, H: null });
 
 export function ColonyView(props: Props) {
   const { tasks, users, members, project, user, timer, selectedId } = props;
@@ -108,8 +139,16 @@ export function ColonyView(props: Props) {
   const [mode, setMode] = useState<"outside" | "diving" | "inside" | "surfacing">("outside");
   const [focusRoom, setFocusRoom] = useState<string | null>(null);
   const [nestPanel, setNestPanel] = useState<NestPanel>(null);
-  const [tool, setTool] = useState<"chalk" | "dig" | null>(null);
+  const [tool, setTool] = useState<"chalk" | "area" | "dig" | null>(null);
   const [overlay, setOverlay] = useState<Overlay>(null);
+  /** 保存を待っている置き場所。返事を待たずに、置いた・動かした場所へすぐ描く。 */
+  const [localSpots, setLocalSpots] = useState<Record<string, ColonyPlacement>>({});
+  const [draft, setDraft] = useState<DraftSweet | null>(null);
+  const [draftArea, setDraftArea] = useState<DraftArea | null>(null);
+  /** 落としたばかりのお菓子。吹き出しで仮の名前を選んだ状態にし、そのまま書き換えられるようにする。 */
+  const [justDropped, setJustDropped] = useState<string | null>(null);
+  const selectRef = useRef(props.onSelect);
+  selectRef.current = props.onSelect;
   const [carry, setCarry] = useState<{ size: number; x: number; y: number } | null>(null);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -134,19 +173,73 @@ export function ColonyView(props: Props) {
     enabled: !!actor && mode !== "outside",
   });
   const contributions = contributionsQuery.data;
+  // 巣の中の成果（ランキングと同じ4つの数字）。順位表で選んだ数字と期間で、部屋の札・アリの札・カードを揃える。
+  const [metric, setMetric] = useState<ColonyMetric>("OutputVolume");
+  const [period, setPeriod] = useState(1);
+  const [nestView, setNestView] = useState<{ level: NestLevel; room: string | null }>({ level: "team", room: null });
+  const achievementsQuery = useQuery({
+    queryKey: ["colony-achievements", actor, month, period],
+    queryFn: () => api.colonyAchievements(actor, month, period),
+    enabled: !!actor && mode !== "outside",
+  });
+  const achievements = achievementsQuery.data;
+  const scores = useMemo(() => (achievements ? nestScores(achievements, metric) : null), [achievements, metric]);
+  const periodLabel = periodOptions.find((o) => o.value === period)?.label ?? "今月";
+  const placements = useMemo(() => ({ ...(org?.Placements ?? {}), ...localSpots }), [org, localSpots]);
+  // 置き場所が届く前に描くと、いったん自動の並びで出てから置いた場所へ跳ぶ。最初の1回は待つ。
+  const placementsReady = !orgQuery.isLoading;
+  const today = dateAfter(0);
+  const schedule = useMemo(
+    () => (props.holidays ? { today, holidays: props.holidays } : undefined),
+    [today, props.holidays],
+  );
   const model = useMemo(
-    () => buildProjectColony(tasks, users, members, actor, timer, showClosed),
-    [tasks, users, members, actor, timer, showClosed],
+    () =>
+      buildProjectColony(placementsReady ? tasks : [], users, members, actor, timer, showClosed, placements, schedule),
+    [placementsReady, tasks, users, members, actor, timer, showClosed, placements, schedule],
   );
   const { world, positions, parentIds, foodOf } = model;
-  const displayWorld = useMemo(
-    () => ({
-      ...world,
-      events: delivery ? [delivery] : [],
-      foods: delivery ? world.foods.filter((f) => f.id !== delivery.id) : world.foods,
-    }),
-    [world, delivery],
-  );
+  const draftShown = draft && !(draft.savedId && foodOf.has(draft.savedId));
+  const draftAreaShown = draftArea && !(draftArea.savedId && model.areas.some((a) => a.id === draftArea.savedId));
+  const displayWorld = useMemo(() => {
+    let foods = delivery ? world.foods.filter((f) => f.id !== delivery.id) : world.foods;
+    if (draft && draftShown) foods = [...foods, draftFood(draft.id, draft.size, draft.point, "")];
+    let marks = world.marks;
+    if (draftArea && draftAreaShown) {
+      const { x, y, w, h } = draftArea.box;
+      const mark: Mark = {
+        id: draftAreaId,
+        team: draftAreaId,
+        name: "新しいエリア",
+        color: "#2f7d6f",
+        rounded: true,
+        points: [
+          { x, y },
+          { x: x + w / 2, y: y - 16 },
+          { x: x + w, y },
+          { x: x + w + 16, y: y + h / 2 },
+          { x: x + w, y: y + h },
+          { x: x + w / 2, y: y + h + 16 },
+          { x, y: y + h },
+          { x: x - 16, y: y + h / 2 },
+        ],
+      };
+      marks = [...marks, mark];
+    }
+    return { ...world, foods, marks, events: delivery ? [delivery] : [] };
+  }, [world, delivery, draft, draftShown, draftArea, draftAreaShown]);
+  // 保存した下書きの実物が地図に出たら、下書きを消してそのお菓子を選ぶ（置いた場所から途切れずに続く）。
+  useEffect(() => {
+    if (draft?.savedId && foodOf.has(draft.savedId)) {
+      const id = draft.savedId;
+      setDraft(null);
+      setJustDropped(id);
+      props.onSelect(id);
+    }
+  }, [draft, foodOf]);
+  useEffect(() => {
+    if (draftArea?.savedId && model.areas.some((a) => a.id === draftArea.savedId)) setDraftArea(null);
+  }, [draftArea, model.areas]);
   const activeUsers = useMemo(() => users.filter((u) => u.IsActive), [users]);
   const emblems = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -185,16 +278,23 @@ export function ColonyView(props: Props) {
       roomOutput,
       companyOutput: (contributions?.Company ?? []).reduce((s, m) => s + m.OutputMinutes, 0),
       teachingMinutes: lastOf(contributions?.Company)?.TeachingMinutes ?? 0,
+      scores,
     };
-  }, [layout, activeUsers, org, actor, focusRoom, nestPanel, tool, permissions, contributions]);
+  }, [layout, activeUsers, org, actor, focusRoom, nestPanel, tool, permissions, contributions, scores]);
   const nestStateRef = useRef(nestState);
   nestStateRef.current = nestState;
-  const sceneState = useRef({
+  const groundTool = tool === "chalk" || tool === "area" ? tool : null;
+  // 選んだお菓子には、書き換えられる吹き出し（SweetCard）を出す。一覧から末端を選んだときは、それを含むお菓子。
+  const cardFood =
+    mode === "outside" && !panel && !groundTool && selectedId
+      ? world.foods.find((f) => f.id === (foodOf.get(selectedId) ?? selectedId))
+      : undefined;
+  const cardRoot = cardFood ? tasks.find((t) => t.Id === cardFood.id) : undefined;
+  const sceneState = useRef<SceneState>({
     world: displayWorld,
     selected: selectedId,
     actor,
-    tool: false,
-    draft: [] as Point[],
+    tool: groundTool,
     roles,
     emblems,
     policies: org?.Policies,
@@ -205,11 +305,13 @@ export function ColonyView(props: Props) {
     selected: selectedId,
     actor,
     world: displayWorld,
-    tool: tool === "chalk",
+    tool: groundTool,
     roles,
     emblems,
     policies: org?.Policies,
     idle,
+    // 書き換えられる吹き出しを出している間は、お菓子の読むだけの吹き出しを重ねない。
+    hideFoodNotes: !!cardRoot,
   };
   const handlers = useRef<{
     pick: (p: Point, id: string | null) => void;
@@ -221,6 +323,12 @@ export function ColonyView(props: Props) {
     nestDrop: (antId: string, from: string | null, to: string | null) => void;
     nestCanDrop: (antId: string, room: string) => boolean;
     exitNest: () => void;
+    canDragSweet: (id: string) => boolean;
+    moveSweet: (id: string, to: Point) => void;
+    chalkLine: (points: Point[], size: number) => void;
+    canEditAreas: () => boolean;
+    drawArea: (box: Box) => void;
+    editArea: (id: string, box: Box, delta: Point | null) => void;
   }>();
 
   function say(text: string, error = false) {
@@ -231,14 +339,121 @@ export function ColonyView(props: Props) {
     const timeout = window.setTimeout(() => setToast(null), toast.error ? 5200 : 2600);
     return () => window.clearTimeout(timeout);
   }, [toast]);
+  /** 自動で並んでいたものを、いま見えている位置で固める分（置いた・動かしたもの以外が跳ねないように）。 */
+  function keepFor(areaId: string | null, except: Set<string> = new Set()): ColonyKeep {
+    const area = areaId ? model.areas.find((a) => a.id === areaId) : undefined;
+    return {
+      areas: model.areas.filter((a) => !a.placed && !except.has(a.id)).map((a) => ({ task_id: a.id, ...a.box })),
+      sweets: (area?.sweets ?? [])
+        .filter((s) => !s.done && !except.has(s.id))
+        .map((s) => ({ task_id: s.id, x: s.x, y: s.y })),
+    };
+  }
+  function keepSpots(keep: ColonyKeep): Record<string, ColonyPlacement> {
+    const spots: Record<string, ColonyPlacement> = {};
+    for (const a of keep.areas) spots[a.task_id] = spotOf(a);
+    for (const s of keep.sweets) if (!placements[s.task_id]) spots[s.task_id] = pointSpot(s);
+    return spots;
+  }
+  /**
+   * 置き場所の保存。返事を待たずに新しい場所へ描き（置いた感を途切れさせない）、
+   * 通らなければ元の場所へ戻して理由を出す。
+   */
+  async function saveLayout(spots: Record<string, ColonyPlacement>, run: () => Promise<unknown>, done = "") {
+    setLocalSpots((current) => ({ ...current, ...spots }));
+    let ok = false;
+    try {
+      await run();
+      ok = true;
+      if (done) say(done);
+      await queryClient.invalidateQueries({ queryKey: ["colony-org"] });
+    } catch (error) {
+      say(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      // 後から別の操作で置き直した分は残す。
+      setLocalSpots((current) => {
+        const next = { ...current };
+        for (const id of Object.keys(spots)) if (next[id] === spots[id]) delete next[id];
+        return next;
+      });
+    }
+    return ok;
+  }
+  /**
+   * 手持ちのお菓子を落とした。何も聞かずにその場へ置き（仮の名前・大きさなりの見積と期日）、
+   * 寄っていった吹き出しで名前などを直接書き換えてもらう（2026-11-28 社長要望: OK や保存はいらない）。
+   */
+  async function dropNow(area: string, size: number, point: Point) {
+    const current: DraftSweet = { id: "draft-" + Date.now(), area, size, point };
+    setDraft(current);
+    const keep = keepFor(area);
+    let savedId = "";
+    const ok = await saveLayout(keepSpots(keep), async () => {
+      const result = await api.colonyDropSweet({
+        user_id: actor,
+        area_task_id: area,
+        name: `新しい${sweetSizeLabel[size]}`,
+        size,
+        assigned_manhour: sizeMinutes[size],
+        end_date: dateAfter(size >= 2 ? 21 : 7),
+        x: point.x,
+        y: point.y,
+        keep,
+      });
+      savedId = result.task_id;
+    });
+    if (ok && savedId) {
+      setDraft((d) => (d && d.id === current.id ? { ...d, savedId } : d));
+      props.onRefresh();
+    } else {
+      setDraft((d) => (d && d.id === current.id ? null : d));
+    }
+  }
+  /** もう1つ割る（まだ割っていなければ2つに割る）。新しいかけらは吹き出しで名前を書いてもらう。 */
+  async function splitMore(task: Task) {
+    const children = tasks.filter((t) => t.ParentTaskId === task.Id);
+    await act(
+      () => api.splitTask(task.Id, actor, planSplit(task, children), undefined, task.Revision),
+      children.length ? "かけらを1つ割りました。名前を書いてください" : "2つに割りました。かけらに名前を書いてください",
+      true,
+    );
+  }
+  function completePiece(id: string) {
+    const task = tasks.find((t) => t.Id === id);
+    if (task) complete(task, false);
+  }
+  async function saveDraftArea(name: string, due: string) {
+    if (!draftArea || draftArea.savedId || pending) return;
+    const box = draftArea.box;
+    const keep = keepFor(null);
+    let savedId = "";
+    setPending(true);
+    try {
+      const ok = await saveLayout(
+        keepSpots(keep),
+        async () => {
+          const result = await api.colonyCreateArea(actor, name, due, box, keep);
+          savedId = result.task_id;
+        },
+        `エリア「${name}」を作りました`,
+      );
+      if (ok && savedId) {
+        setDraftArea((d) => (d && d.box === box ? { ...d, savedId } : d));
+        props.onRefresh();
+      }
+    } finally {
+      setPending(false);
+    }
+  }
   async function act(run: () => Promise<unknown>, done: string, refreshTasks = false) {
     if (pending) return false;
     setPending(true);
     try {
       await run();
-      say(done);
+      if (done) say(done);
       await queryClient.invalidateQueries({ queryKey: ["colony-org"] });
       void queryClient.invalidateQueries({ queryKey: ["colony-contributions"] });
+      void queryClient.invalidateQueries({ queryKey: ["colony-achievements"] });
       if (refreshTasks) props.onRefresh();
       return true;
     } catch (error) {
@@ -272,8 +487,11 @@ export function ColonyView(props: Props) {
         );
         return;
       }
+      // お菓子を選ぶと、寄っていって書き換えられる吹き出しを出す。細かい操作は吹き出しの「詳細」から。
       props.onSelect(id);
-      setPanel(id ? "task" : null);
+      setPanel(null);
+      setJustDropped(null);
+      if (id) scene.current?.reveal(p);
     },
     enterNest() {
       if (mode !== "outside") return;
@@ -365,6 +583,69 @@ export function ColonyView(props: Props) {
         setMode("outside");
       }, 420);
     },
+    canDragSweet(id) {
+      // 落としたばかりで保存を待っているお菓子は、実物が出てから動かす。
+      if (draft && id === draft.id) return false;
+      const food = world.foods.find((f) => f.id === id);
+      if (!food || !user?.IsActive || !permissions) return false;
+      // 置ける大きさまでなら動かせる。エリアを編集できる人（課長以上）はどれでも。
+      return sizeKinds.indexOf(food.kind) <= permissions.MaxSweetSize || permissions.CreateArea;
+    },
+    moveSweet(id, to) {
+      if (draft && id === draft.id) {
+        setDraft({ ...draft, point: to });
+        return;
+      }
+      const area = model.areas.find((a) => a.sweets.some((s) => s.id === id));
+      const keep = keepFor(area?.id ?? null, new Set([id]));
+      void saveLayout({ ...keepSpots(keep), [id]: pointSpot(to) }, () =>
+        api.colonyArrange({ user_id: actor, areas: [], sweets: [{ task_id: id, ...to }], keep }),
+      );
+    },
+    chalkLine(points, size) {
+      void act(
+        () =>
+          api.colonyWritePolicy(actor, {
+            kind: "line",
+            text: "",
+            x: points[0].x,
+            y: points[0].y,
+            size,
+            points: points.map((p) => [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10]),
+          }),
+        "地面に線を引きました",
+      );
+    },
+    canEditAreas() {
+      return !!permissions?.CreateArea && !!user?.IsActive;
+    },
+    drawArea(box) {
+      if (!permissions?.CreateArea) {
+        say("エリアを作れるのは課長以上です", true);
+        return;
+      }
+      const problem = areaProblem(
+        box,
+        model.areas.map((a) => a.box),
+      );
+      if (problem) {
+        say(problem, true);
+        return;
+      }
+      setDraftArea({ box });
+    },
+    editArea(id, box, delta) {
+      const area = model.areas.find((a) => a.id === id);
+      if (!area) return;
+      // 動かすときは中のお菓子も同じだけ動かす。大きさを変えるときはお菓子はそのまま（縮める限界の確認に使う）。
+      const sweets = delta ? area.sweets.map((s) => ({ task_id: s.id, x: s.x + delta.x, y: s.y + delta.y })) : [];
+      const keep = keepFor(delta ? null : id, new Set([id]));
+      const spots: Record<string, ColonyPlacement> = { ...keepSpots(keep), [id]: spotOf(box) };
+      for (const s of sweets) spots[s.task_id] = pointSpot(s);
+      void saveLayout(spots, () =>
+        api.colonyArrange({ user_id: actor, areas: [{ task_id: id, ...box }], sweets, keep }),
+      );
+    },
   };
 
   async function assign(owner: string, task: Task) {
@@ -383,6 +664,13 @@ export function ColonyView(props: Props) {
       enterNest: () => handlers.current?.enterNest(),
       canDragAnt: (owner) => handlers.current?.canDragAnt(owner) ?? false,
       dropAnt: (owner, food) => handlers.current?.dropAnt(owner, food),
+      canDragSweet: (id) => handlers.current?.canDragSweet(id) ?? false,
+      moveSweet: (id, to) => handlers.current?.moveSweet(id, to),
+      chalkLine: (points, size) => handlers.current?.chalkLine(points, size),
+      canEditAreas: () => handlers.current?.canEditAreas() ?? false,
+      drawArea: (box) => handlers.current?.drawArea(box),
+      editArea: (id, box, delta) => handlers.current?.editArea(id, box, delta),
+      notice: (text) => say(text, true),
     });
     scene.current = instance;
     instance.viewpoint(0.27);
@@ -393,6 +681,7 @@ export function ColonyView(props: Props) {
       canDrop: (antId, room) => handlers.current?.nestCanDrop(antId, room) ?? false,
       exit: () => handlers.current?.exitNest(),
       zoom: () => undefined,
+      view: (level, room) => setNestView({ level, room }),
     });
     nestScene.current = inside;
     return () => {
@@ -412,6 +701,9 @@ export function ColonyView(props: Props) {
       setOverlay(null);
       setTool(null);
       setNestPanel(null);
+      // 選んでいたお菓子の吹き出しも閉じる。保存中のものは、実物が出るまで消さない。
+      selectRef.current(null);
+      setDraftArea((d) => (d?.savedId ? d : null));
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
@@ -428,12 +720,17 @@ export function ColonyView(props: Props) {
       if (!rect || e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
       const screen = { x: e.clientX - rect.left, y: e.clientY - rect.top };
       const point = scene.current?.worldAt(screen);
-      const area = point ? scene.current?.areaAt(point) : null;
-      if (!area) {
+      const frame = point ? scene.current?.frameAt(point) : null;
+      if (!point || !frame) {
         say("エリア（枠で囲まれた区画）の中に落としてください", true);
         return;
       }
-      setOverlay({ kind: "drop", area, size, screen: keepInside(screen, 300) });
+      // まず落とした場所にそのまま置き、寄っていった吹き出しで名前などを直接書いてもらう（2026-11-28 社長要望）。
+      const at = clampInto(frame.box, point);
+      setPanel(null);
+      props.onSelect(null);
+      scene.current?.focus(at);
+      void dropNow(frame.id, size, at);
     };
     window.addEventListener("pointermove", moveCarry);
     window.addEventListener("pointerup", release, { once: true });
@@ -449,13 +746,14 @@ export function ColonyView(props: Props) {
     const position = positions.get(task.Id);
     if (position) scene.current?.focus(position);
   }
-  function complete(task: Task) {
+  /** follow = 巣まで運ぶ様子が見えるよう引いて見せる。吹き出しから1かけらずつ運ぶときは視点を動かさない。 */
+  function complete(task: Task, follow = true) {
     // 完了は楽観更新。保存の往復を待たずに、かけらを巣へ運ぶ動きを始める（CLAUDE.md 5.7: ボタンを塞がない）。
     const food = world.foods.find((f) => f.id === (foodOf.get(task.Id) ?? task.Id));
     void props.onComplete(task.Id);
     if (food) {
       const point = positionAt(food, Date.now());
-      scene.current?.frameDelivery(point);
+      if (follow) scene.current?.frameDelivery(point);
       setDelivery({
         ...point,
         id: task.Id,
@@ -494,6 +792,9 @@ export function ColonyView(props: Props) {
         users,
         viewer: actor,
         contributions,
+        achievements,
+        metric,
+        periodLabel,
         busy: pending,
         onClose: () => {
           setNestPanel(null);
@@ -527,6 +828,18 @@ export function ColonyView(props: Props) {
               <button type="button" className="summary" onClick={() => setPanel(panel === "list" ? null : "list")}>
                 <Icon name="list" /> タスク一覧 <span>{listed.length}</span>
               </button>
+              {schedule && (
+                <span className="pace-legend" title="エリアとお菓子の円グラフ。予定は、今日の終わりまでに進んでいるはずの量（着手日〜期日の稼働日で数える）">
+                  <i className="done" />
+                  予定どおり
+                  <i className="ahead" />
+                  予定より先
+                  <i className="behind" />
+                  不足
+                  <i className="rest" />
+                  これから
+                </span>
+              )}
             </div>
             <div className="top-right">
               <button type="button" className="tool-btn" onClick={props.onRefresh} aria-label="タスクを再取得">
@@ -574,8 +887,15 @@ export function ColonyView(props: Props) {
                 type="button"
                 className={"slot tool" + (tool === "chalk" ? " on" : "") + (permissions?.WritePolicy ? "" : " locked")}
                 disabled={!permissions?.WritePolicy}
-                title={permissions?.WritePolicy ? "チョークで方針を書く（地面をクリック）" : "チョークを使えるのは社長だけです"}
-                onClick={() => setTool(tool === "chalk" ? null : "chalk")}
+                title={
+                  permissions?.WritePolicy
+                    ? "チョークで方針を書く（地面をドラッグで線、クリックで文字）"
+                    : "チョークを使えるのは社長だけです"
+                }
+                onClick={() => {
+                  setOverlay(null);
+                  setTool(tool === "chalk" ? null : "chalk");
+                }}
               >
                 <span className="chalk-stick" aria-hidden="true" />
                 <small>チョーク</small>
@@ -583,10 +903,17 @@ export function ColonyView(props: Props) {
               </button>
               <button
                 type="button"
-                className={"slot tool" + (permissions?.CreateArea ? "" : " locked")}
+                className={"slot tool" + (tool === "area" ? " on" : "") + (permissions?.CreateArea ? "" : " locked")}
                 disabled={!permissions?.CreateArea}
-                title={permissions?.CreateArea ? "新しいエリア（業務の区分け）を作る" : "エリアを作れるのは課長以上です"}
-                onClick={() => setOverlay({ kind: "area" })}
+                title={
+                  permissions?.CreateArea
+                    ? "エリア（業務の区分け）を作る・動かす・大きさを変える"
+                    : "エリアを作れるのは課長以上です"
+                }
+                onClick={() => {
+                  setOverlay(null);
+                  setTool(tool === "area" ? null : "area");
+                }}
               >
                 <Icon name="zone" size={26} />
                 <small>エリア</small>
@@ -631,11 +958,13 @@ export function ColonyView(props: Props) {
                 <Icon name="plus" />
               </button>
             </div>
-            {!panel && !overlay && (
-              <div className="map-hint">
+            {!panel && !overlay && !draft && !draftArea && (
+              <div className={"map-hint" + (tool === "chalk" || tool === "area" ? " tool-hint" : "")}>
                 {tool === "chalk"
-                  ? "地面をクリックして方針を書く · 書いた字をクリックすると消せる"
-                  : "お菓子をクリックして編集 · アリをつかんでお菓子へ運ぶと割り振り · 巣の入口をクリックで巣の中へ"}
+                  ? "地面をドラッグして線を引く · クリックで文字を書く · 書いた線や字をクリックすると消せる · Escで終わる"
+                  : tool === "area"
+                    ? "空いた地面をドラッグして新しいエリアを作る · 枠の中をドラッグで移動 · 角や辺をドラッグで大きさを変える · Escで終わる"
+                    : "お菓子をクリックで編集・ドラッグで場所を変える · アリをつかんでお菓子へ運ぶと割り振り · 巣の入口で巣の中へ"}
               </div>
             )}
             {panel && (
@@ -736,6 +1065,28 @@ export function ColonyView(props: Props) {
                 <small>食料庫</small>
               </button>
             </div>
+            {org && (
+              <NestBoard
+                data={achievements}
+                loading={achievementsQuery.isLoading}
+                level={nestView.level}
+                roomId={focusRoom && focusRoom !== STORAGE_ROOM && focusRoom !== NURSERY_ROOM ? focusRoom : nestView.room}
+                metric={metric}
+                onMetric={setMetric}
+                period={period}
+                onPeriod={setPeriod}
+                org={org}
+                layout={layout}
+                users={users}
+                viewer={actor}
+                onSelectAnt={(id) => setNestPanel({ kind: "ant", id })}
+                onSelectRoom={(id) => {
+                  setFocusRoom(id);
+                  setNestPanel({ kind: "room", id });
+                  nestScene.current?.focusRoom(id);
+                }}
+              />
+            )}
             {!nestPanel && !overlay && (
               <div className="map-hint nest-hint">
                 {tool === "dig"
@@ -790,28 +1141,38 @@ export function ColonyView(props: Props) {
           </>
         )}
 
-        {overlay?.kind === "drop" && (
-          <DropForm
-            screen={overlay.screen}
-            size={overlay.size}
-            areaName={formatDisplayText(tasks.find((t) => t.Id === overlay.area)?.Name) || "エリア"}
+        {cardRoot && cardFood && (
+          <SweetCard
+            key={cardRoot.Id}
+            scene={scene.current}
+            at={{ x: cardFood.x, y: cardFood.y }}
+            radius={cardFood.size ?? 30}
+            root={cardRoot}
+            tasks={visibleTasks}
+            kind={cardFood.kind as SweetKind}
             busy={pending}
-            onCancel={() => setOverlay(null)}
-            onSave={(name, minutes, due) =>
-              void act(
-                () =>
-                  api.colonyDropSweet({
-                    user_id: actor,
-                    area_task_id: overlay.area,
-                    name,
-                    size: overlay.size,
-                    assigned_manhour: minutes,
-                    end_date: due,
-                  }),
-                `${sweetSizeLabel[overlay.size]}「${name}」を置きました`,
-                true,
-              ).then((ok) => ok && setOverlay(null))
-            }
+            focusName={justDropped === cardRoot.Id}
+            pace={cardFood.pace}
+            actions={{
+              canEdit: (task) => colonyCanEdit(task, user),
+              onRename: (id, name) => void props.onRename(id, name),
+              onEstimate: (id, minutes) => void props.onSaveEstimate(id, minutes),
+              onDue: (id, date) => void props.onSaveDue(id, date),
+              onSplit: (task) => void splitMore(task),
+              onComplete: (id) => completePiece(id),
+              onReopen: (id) => void props.onReopen(id),
+            }}
+            onFinish={() => complete(cardRoot)}
+            onDetail={() => setPanel("task")}
+          />
+        )}
+        {!inside && draftArea && draftAreaShown && !draftArea.savedId && (
+          <AreaBubble
+            scene={scene.current}
+            box={draftArea.box}
+            busy={pending}
+            onCancel={() => setDraftArea(null)}
+            onSave={(name, due) => void saveDraftArea(name, due)}
           />
         )}
         {overlay?.kind === "chalk" && (
@@ -858,17 +1219,6 @@ export function ColonyView(props: Props) {
               </button>
             </div>
           </div>
-        )}
-        {overlay?.kind === "area" && (
-          <AreaForm
-            busy={pending}
-            onCancel={() => setOverlay(null)}
-            onSave={(name, due) =>
-              void act(() => api.colonyCreateArea(actor, name, due), `エリア「${name}」を作りました`, true).then(
-                (ok) => ok && setOverlay(null),
-              )
-            }
-          />
         )}
         {overlay?.kind === "assign" && (
           <div className="center-card" role="dialog" aria-label="割り振るかけらを選ぶ">
@@ -964,89 +1314,38 @@ function FloatingForm({
   );
 }
 
-function DropForm({
-  screen,
-  size,
-  areaName,
+function AreaBubble({
+  scene,
+  box,
   busy,
   onSave,
   onCancel,
 }: {
-  screen: Point;
-  size: number;
-  areaName: string;
-  busy: boolean;
-  onSave: (name: string, minutes: number, due: string) => void;
-  onCancel: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [hours, setHours] = useState(String(sizeMinutes[size] / 60));
-  const [due, setDue] = useState(dateAfter(size >= 2 ? 21 : 7));
-  return (
-    <form
-      className="floating-form drop-form"
-      style={{ left: screen.x, top: screen.y } as CSSProperties}
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (name.trim()) onSave(name.trim(), Math.max(30, Math.round(Number(hours) * 60)), due);
-      }}
-    >
-      <div className="dropped" aria-hidden="true">
-        <SweetIcon kind={sizeKinds[size]} size={48} />
-      </div>
-      <p>
-        <b>{areaName}</b> に{sweetSizeLabel[size]}を置く
-      </p>
-      <label>
-        仕事の名前
-        <input autoFocus required value={name} onChange={(e) => setName(e.target.value)} />
-      </label>
-      <div className="form-row">
-        <label>
-          見積MH
-          <input type="number" min="0.5" step="0.5" value={hours} onChange={(e) => setHours(e.target.value)} />
-        </label>
-        <label>
-          期日
-          <input type="date" required value={due} onChange={(e) => setDue(e.target.value)} />
-        </label>
-      </div>
-      <div className="actions">
-        <button className="primary" disabled={busy || !name.trim()}>
-          置く
-        </button>
-        <button type="button" className="tool-btn" onClick={onCancel}>
-          やめる
-        </button>
-      </div>
-    </form>
-  );
-}
-
-function AreaForm({
-  busy,
-  onSave,
-  onCancel,
-}: {
+  scene: SceneApi | undefined;
+  box: Box;
   busy: boolean;
   onSave: (name: string, due: string) => void;
   onCancel: () => void;
 }) {
   const [name, setName] = useState("");
   const [due, setDue] = useState(dateAfter(90));
+  const at = useMemo(() => ({ x: box.x + box.w, y: box.y + box.h / 2 }), [box]);
+  const atLeft = useMemo(() => ({ x: box.x, y: box.y + box.h / 2 }), [box]);
   return (
-    <form
-      className="center-card"
-      onSubmit={(e) => {
-        e.preventDefault();
+    <GroundBubble
+      scene={scene}
+      at={at}
+      atLeft={atLeft}
+      className="area-bubble"
+      onSubmit={() => {
         if (name.trim()) onSave(name.trim(), due);
       }}
     >
-      <h3>新しいエリアを作る</h3>
-      <p className="nest-note">エリアは業務のざっくりとした区分けです。地面に枠で囲まれた区画として現れます。</p>
+      <p className="bubble-lead">ここに新しいエリアを作ります</p>
+      <p className="bubble-ask">エリアは業務のざっくりとした区分けです。名前を入れてください</p>
       <label>
         エリアの名前
-        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} />
+        <input data-autofocus="" value={name} onChange={(e) => setName(e.target.value)} />
       </label>
       <label>
         期日
@@ -1060,7 +1359,7 @@ function AreaForm({
           やめる
         </button>
       </div>
-    </form>
+    </GroundBubble>
   );
 }
 

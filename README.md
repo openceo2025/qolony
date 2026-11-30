@@ -117,6 +117,20 @@ president sees everyone's.
 
 A room's leader is a manager or a chief. Permissions are checked on the server.
 
+## Management board (`/board`)
+
+A separate entry for managers: hand out `http://<server>:8000/board`. It fits on one PC screen
+without page scrolling.
+
+- Pick a granularity on the left: company / areas / nested levels / tasks / rooms / people.
+- Click rows in the middle list to select them (up to five) and compare them in the charts on the right.
+  `›` moves one level down, limited to that row.
+- Work: gap to plan over time, plan vs actual, forecast finish at the current pace, schedule × effort.
+- People and rooms: utilization (planned load ahead), worked hours and the part over capacity,
+  output over time, work speed.
+- Work is visible to everyone. People's numbers: the president sees everyone, managers and chiefs see
+  their rooms and below, members see only themselves.
+
 ## Install on Windows (no Python or Node needed)
 
 Download `qolony_windows_*.zip` from [Releases](https://github.com/openceo2025/qolony/releases),

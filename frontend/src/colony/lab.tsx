@@ -48,6 +48,7 @@ function Lab() {
         onSaveMemo={(id, memo) => patch(id, { Memo: memo })}
         onSaveEstimate={(id, minutes) => patch(id, { AssignedManHour: minutes })}
         onSaveDue={(id, date) => patch(id, { EndDate: date })}
+        onRename={(id, name) => patch(id, { Name: name })}
         onCreate={() => Promise.resolve(false)}
         onRefresh={() => undefined}
       />

@@ -6,7 +6,7 @@ import pytest
 
 from app.tms_core.db.models import Task
 from app.tms_core.domain.colony import ColonyPermissionError
-from app.tms_core.services.colony import ColonyService
+from app.tms_core.services.colony import ColonyService, FrameInput, Keep, SpotInput
 from app.tms_core.services.core import UserInputError
 
 from tests.services.test_rankings import _build_service, _create_task
@@ -178,3 +178,177 @@ def test_contributions_follow_ranking_publication_and_sum_teams(tmp_path) -> Non
 
     as_top = colony.contributions(ids["top"], "2026-05")
     assert all(p.Visible for p in as_top["People"])
+
+
+def test_achievements_rank_people_inside_rooms_and_teams_per_person(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    # 見積 / 実績。worker は速さ 200、mentor は 100、other は 100。top は完了なし。
+    for user, assigned, actual in (("worker", 600, 300), ("mentor", 300, 300), ("other", 60, 60), ("top", 0, 0)):
+        _create_task(
+            repository,
+            project_id=ids["project"],
+            parent_task_id=None,
+            name=f"{user}-done",
+            assignee_user_id=ids[user],
+            creator_user_id=ids["top"],
+            start_date=date(2026, 5, 1),
+            end_date=date(2026, 5, 30),
+            assigned_manhour=assigned or 30,
+            actual_manhour=actual or 30,
+            completed_at=datetime(2026, 5, 20, 12, 0) if assigned else None,
+        )
+    sales = colony.dig_room(ids["top"], parent_team_id=None, name="営業課", emblem=None)
+    dev = colony.dig_room(ids["top"], parent_team_id=None, name="開発課", emblem=None)
+    empty = colony.dig_room(ids["top"], parent_team_id=None, name="空き部屋", emblem=None)
+    for uid in (ids["worker"], ids["other"], ids["top"]):
+        colony.join(ids["top"], sales, uid)
+    colony.join(ids["top"], dev, ids["mentor"])
+
+    as_other = colony.achievements(ids["other"], "2026-05", 1)
+    people = {p["UserId"]: p for p in as_other["People"]}
+    # 上位半分（worker・mentor）と本人だけ見える。社長（完了なし）は見えない。
+    assert people[ids["worker"]]["Values"]["OutputVolume"] == 600
+    assert people[ids["other"]]["Values"]["OutputVolume"] == 60
+    assert people[ids["other"]]["Ranks"]["OutputVolume"] == 3
+    assert people[ids["top"]]["Values"]["OutputVolume"] is None
+    assert people[ids["top"]]["Ranks"]["OutputVolume"] is None
+
+    teams = {t["TeamId"]: t for t in as_other["Teams"]}
+    assert teams[sales]["Score"].OutputVolume == 660
+    assert teams[sales]["Score"].OutputPerPerson == 220.0
+    # 合計は営業課が多いが、一人あたりでは開発課（300）が上。
+    assert teams[dev]["Ranks"]["OutputVolume"] == 1
+    assert teams[sales]["Ranks"]["OutputVolume"] == 2
+    assert teams[empty]["Ranks"]["OutputVolume"] is None
+    assert as_other["RankedTeamCount"] == 2
+
+    inside = teams[sales]["Members"]["OutputVolume"]
+    assert [(e["UserId"], e["Rank"]) for e in inside["Entries"]] == [(ids["worker"], 1), (ids["other"], 2)]
+    assert inside["Hidden"] == 1  # 社長の分は名前も値も出さない
+    assert as_other["Company"].OutputVolume == 960
+
+    as_top = colony.achievements(ids["top"], "2026-05", 1)
+    sales_inside = {t["TeamId"]: t for t in as_top["Teams"]}[sales]["Members"]["OutputVolume"]
+    assert sales_inside["Hidden"] == 0
+    assert [e["Rank"] for e in sales_inside["Entries"]] == [1, 2, 3]
+    assert all(p["Values"]["WorkSpeed"] is not None for p in as_top["People"])
+
+    with pytest.raises(UserInputError):
+        colony.achievements(ids["other"], "2026-05", 2)
+
+
+# ---- 巣の外の置き場所（2026-11-28）----
+
+DUE = date(2026, 12, 1)
+
+
+def _placement(colony: ColonyService, viewer: str, task_id: str) -> dict | None:
+    return colony.get_org(viewer)["Placements"].get(task_id)
+
+
+def _area(colony: ColonyService, actor: str, name: str, frame: tuple[float, float, float, float]) -> str:
+    area_id, _ = colony.create_area(actor, name=name, end_date=DUE, frame=frame)
+    return area_id
+
+
+def _crumb(colony: ColonyService, actor: str, area_id: str, spot: tuple[float, float], size: int = 0) -> str:
+    task_id, _ = colony.drop_sweet(
+        actor, area_task_id=area_id, name="仕事", size=size, assigned_minutes=60, end_date=DUE, spot=spot
+    )
+    return task_id
+
+
+def test_area_is_placed_where_it_was_drawn_and_never_overlaps(tmp_path) -> None:
+    colony, _, _, ids = _colony(tmp_path)
+    area = _area(colony, ids["top"], "新規事業", (400, 0, 400, 300))
+    assert _placement(colony, ids["worker"], area) == {"X": 400, "Y": 0, "W": 400, "H": 300}
+
+    with pytest.raises(UserInputError, match="重なります"):
+        colony.create_area(ids["top"], name="重なる", end_date=DUE, frame=(500, 100, 400, 300))
+    with pytest.raises(UserInputError, match="巣の入口"):
+        colony.create_area(ids["top"], name="巣の上", end_date=DUE, frame=(-100, -50, 400, 300))
+    with pytest.raises(UserInputError, match="広さ"):
+        colony.create_area(ids["top"], name="狭すぎる", end_date=DUE, frame=(1000, 0, 300, 100))
+    # 辺が接するだけなら隣に並べられる。
+    _area(colony, ids["top"], "となり", (800, 0, 400, 300))
+
+
+def test_sweet_stays_where_it_was_dropped_and_only_inside_its_area(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area = _area(colony, ids["top"], "新規事業", (400, 0, 400, 300))
+    crumb = _crumb(colony, ids["worker"], area, (500, 150))
+    assert _placement(colony, ids["worker"], crumb) == {"X": 500, "Y": 150, "W": None, "H": None}
+
+    before = len(repository.list_tasks(service.get_project().Id))
+    with pytest.raises(UserInputError, match="エリアの中"):
+        _crumb(colony, ids["worker"], area, (100, 900))
+    # 場所が通らなければ、場所の無いお菓子も作らない。
+    assert len(repository.list_tasks(service.get_project().Id)) == before
+
+
+def test_area_cannot_shrink_past_its_sweets_but_can_grow_and_carry_them(tmp_path) -> None:
+    colony, _, _, ids = _colony(tmp_path)
+    area = _area(colony, ids["top"], "新規事業", (400, 0, 400, 300))
+    crumb = _crumb(colony, ids["worker"], area, (750, 250))
+    visible = Keep(Sweets=(SpotInput(crumb, 750, 250),))
+
+    with pytest.raises(UserInputError, match="お菓子のあるところより小さく"):
+        colony.arrange(ids["top"], areas=[FrameInput(area, 400, 0, 300, 300)], sweets=[], keep=visible)
+    colony.arrange(ids["top"], areas=[FrameInput(area, 400, 0, 600, 400)], sweets=[], keep=visible)
+    assert _placement(colony, ids["top"], area)["W"] == 600
+
+    # エリアを動かすと、中のお菓子も同じだけ動く（課長以上なので大きさは問わない）。
+    colony.arrange(ids["top"], areas=[FrameInput(area, 1400, 0, 600, 400)], sweets=[SpotInput(crumb, 1750, 250)])
+    assert _placement(colony, ids["top"], crumb)["X"] == 1750
+
+
+def test_moving_a_sweet_follows_the_placing_rights(tmp_path) -> None:
+    colony, _, _, ids = _colony(tmp_path)
+    area = _area(colony, ids["top"], "新規事業", (400, 0, 600, 400))
+    crumb = _crumb(colony, ids["worker"], area, (500, 150))
+    chocolate = _crumb(colony, ids["top"], area, (800, 250), size=3)
+
+    colony.arrange(ids["worker"], areas=[], sweets=[SpotInput(crumb, 550, 200)])
+    assert _placement(colony, ids["worker"], crumb)["X"] == 550
+    with pytest.raises(ColonyPermissionError, match="板チョコを動かせるのは課長以上"):
+        colony.arrange(ids["worker"], areas=[], sweets=[SpotInput(chocolate, 700, 200)])
+    with pytest.raises(ColonyPermissionError, match="エリアの場所"):
+        colony.arrange(ids["worker"], areas=[FrameInput(area, 400, 500, 600, 400)], sweets=[])
+    with pytest.raises(UserInputError, match="別のエリア"):
+        colony.arrange(ids["worker"], areas=[], sweets=[SpotInput(crumb, 2000, 2000)])
+
+    colony.set_role(ids["top"], ids["mentor"], "manager")
+    colony.arrange(ids["mentor"], areas=[], sweets=[SpotInput(chocolate, 700, 200)])
+    assert _placement(colony, ids["top"], chocolate)["X"] == 700
+
+
+def test_rename_follows_the_edit_rule_and_collapses_spaces(tmp_path) -> None:
+    # 落としてすぐ仮の名前で作り、吹き出しで名前を書き換える流れ（2026-11-28）。
+    colony, service, repository, ids = _colony(tmp_path)
+    area = _area(colony, ids["top"], "新規事業", (400, 0, 400, 300))
+    crumb = _crumb(colony, ids["worker"], area, (500, 150))
+    service.rename_task(crumb, "  見積書を\n作る ", operator_user_id=ids["worker"])
+    assert repository.get_task(crumb).Name == "見積書を 作る"
+    with pytest.raises(UserInputError, match="担当者本人"):
+        service.rename_task(crumb, "勝手に変える", operator_user_id=ids["mentor"])
+    with pytest.raises(UserInputError, match="タスク名"):
+        service.rename_task(crumb, "   ", operator_user_id=ids["worker"])
+    service.rename_task(crumb, "社長が直す", operator_user_id=ids["top"])
+    assert repository.get_task(crumb).Name == "社長が直す"
+
+
+def test_keep_freezes_what_was_laid_out_automatically_but_cannot_move_placed_things(tmp_path) -> None:
+    colony, _, _, ids = _colony(tmp_path)
+    legacy, _ = colony.create_area(ids["top"], name="WBSから来たエリア", end_date=DUE)
+    placed = _area(colony, ids["top"], "置いたエリア", (2000, 0, 400, 300))
+    assert _placement(colony, ids["top"], legacy) is None
+
+    # 一般でも、見えている位置を固めることはできる（置いたもの以外が跳ねないように）。
+    keep = Keep(Areas=(FrameInput(legacy, 400, 0, 400, 300), FrameInput(placed, 0, 2000, 400, 300)))
+    _crumb_keep, _ = colony.drop_sweet(
+        ids["worker"], area_task_id=placed, name="仕事", size=0, assigned_minutes=60, end_date=DUE,
+        spot=(2100, 100), keep=keep,
+    )
+    assert _placement(colony, ids["top"], legacy) == {"X": 400, "Y": 0, "W": 400, "H": 300}
+    # 置き場所のあるエリアは keep では動かない。
+    assert _placement(colony, ids["top"], placed)["X"] == 2000

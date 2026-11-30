@@ -18,21 +18,34 @@ from app.tms_core.domain.colony import (
     LEADER_ROLES,
     ROLE_LABELS,
     SWEET_LABELS,
+    ROLES,
     ColonyPermissionError,
+    Rect,
     TeamNode,
     can_assign,
     can_change_leader_or_remove,
     can_create_area,
     can_dig_room,
     can_edit_team_members,
+    can_move_sweet,
     can_place_sweet,
     can_rename_team,
     can_set_role,
     can_write_policy,
     is_ancestor,
+    layout_problem,
     led_subtree,
     max_sweet_size,
     normalize_role,
+)
+from app.tms_core.domain.achievements import (
+    METRICS,
+    PersonSums,
+    Score,
+    person_value,
+    rank_of,
+    score_of,
+    team_value,
 )
 from app.tms_core.domain.metrics import calculate_speed_score
 from app.tms_core.domain.ranking import RankEntry, apply_publication_rule
@@ -64,6 +77,38 @@ class TeamContribution:
     MemberCount: int
     Months: list[MonthValue]
     PerPersonOutputMinutes: list[float]
+
+
+@dataclass(frozen=True)
+class SpotInput:
+    """お菓子の置き場所（中心の点）。"""
+
+    TaskId: str
+    X: float
+    Y: float
+
+
+@dataclass(frozen=True)
+class FrameInput:
+    """エリアの枠（左上と大きさ）。"""
+
+    TaskId: str
+    X: float
+    Y: float
+    W: float
+    H: float
+
+
+@dataclass(frozen=True)
+class Keep:
+    """いま画面に見えている位置をそのまま残す分。
+
+    行の無いエリアやお菓子は自動で並ぶので、1つ置いたり動かしたりすると、まわりが詰め直されて跳ねる。
+    操作のたびに見えている位置ごと保存し、置いたもの以外は動かないようにする。
+    """
+
+    Areas: tuple[FrameInput, ...] = ()
+    Sweets: tuple[SpotInput, ...] = ()
 
 
 def _month_start(value: date) -> date:
@@ -141,6 +186,10 @@ class ColonyService:
                 }
                 for policy in self.repository.list_colony_policies()
             ],
+            "Placements": {
+                placement.TaskId: {"X": placement.X, "Y": placement.Y, "W": placement.W, "H": placement.H}
+                for placement in self.repository.list_colony_placements()
+            },
             "Permissions": {
                 "MaxSweetSize": max_sweet_size(role),
                 "WritePolicy": can_write_policy(role),
@@ -344,11 +393,25 @@ class ColonyService:
         size: int,
         assigned_minutes: int,
         end_date: date,
+        spot: tuple[float, float] | None = None,
+        keep: Keep = Keep(),
     ) -> tuple[str, list[str]]:
+        """お菓子を置く。spot を渡すと、落とした場所にそのまま留まる。"""
         actor = self._actor(actor_id)
         if not can_place_sweet(self._role(actor), size):
             raise ColonyPermissionError(
                 f"{SWEET_LABELS.get(size, 'そのお菓子')}を置ける役職ではありません"
+            )
+        new_id = "__new_sweet__"
+        rows: list[dict[str, Any]] = []
+        if spot is not None:
+            # 作ってから場所が通らないと、場所の無いお菓子だけが残る。先に確かめる。
+            rows = self._checked_rows(
+                actor.Id,
+                areas=[],
+                sweets=[SpotInput(TaskId=new_id, X=spot[0], Y=spot[1])],
+                keep=keep,
+                extra_area_of={new_id: area_task_id},
             )
         task_id, warnings = self.tms.create_task_returning_id(
             name=name,
@@ -361,14 +424,38 @@ class ColonyService:
             is_rework=False,
         )
         self.repository.set_task_colony_size(task_id, size)
+        if rows:
+            for row in rows:
+                if row["TaskId"] == new_id:
+                    row["TaskId"] = task_id
+            self.repository.save_colony_placements(rows, user_id=actor.Id)
         return task_id, warnings
 
-    def create_area(self, actor_id: str, *, name: str, end_date: date) -> tuple[str, list[str]]:
+    def create_area(
+        self,
+        actor_id: str,
+        *,
+        name: str,
+        end_date: date,
+        frame: tuple[float, float, float, float] | None = None,
+        keep: Keep = Keep(),
+    ) -> tuple[str, list[str]]:
+        """エリアを作る。frame（左上x, y, 幅, 高さ）を渡すと、利用者が地面に引いた枠のとおりに置く。"""
         actor = self._actor(actor_id)
         if not can_create_area(self._role(actor)):
             raise ColonyPermissionError("エリアを作れるのは課長以上です")
+        new_id = "__new_area__"
+        rows: list[dict[str, Any]] = []
+        if frame is not None:
+            rows = self._checked_rows(
+                actor.Id,
+                areas=[FrameInput(new_id, *frame)],
+                sweets=[],
+                keep=keep,
+                new_area_ids={new_id},
+            )
         # エリアは一番上のタスク。工数は中のお菓子に持たせるので、最小の30分で作る。
-        return self.tms.create_task_returning_id(
+        task_id, warnings = self.tms.create_task_returning_id(
             name=name,
             assignee_user_id=actor.Id,
             creator_user_id=actor.Id,
@@ -379,6 +466,130 @@ class ColonyService:
             is_rework=False,
             allow_root_by_caller=True,
         )
+        if rows:
+            for row in rows:
+                if row["TaskId"] == new_id:
+                    row["TaskId"] = task_id
+            self.repository.save_colony_placements(rows, user_id=actor.Id)
+        return task_id, warnings
+
+    def arrange(
+        self,
+        actor_id: str,
+        *,
+        areas: list[FrameInput],
+        sweets: list[SpotInput],
+        keep: Keep = Keep(),
+    ) -> None:
+        """エリアを動かす・大きさを変える、お菓子を動かす。"""
+        actor = self._actor(actor_id)
+        rows = self._checked_rows(actor.Id, areas=areas, sweets=sweets, keep=keep)
+        self.repository.save_colony_placements(rows, user_id=actor.Id)
+
+    # ---- 置き場所の確かめ ----
+
+    def _checked_rows(
+        self,
+        actor_id: str,
+        *,
+        areas: list[FrameInput],
+        sweets: list[SpotInput],
+        keep: Keep,
+        extra_area_of: dict[str, str] | None = None,
+        new_area_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """権限と置き場所の決まりを確かめ、保存する行を返す。通らなければ例外。"""
+        actor = self._actor(actor_id)
+        role = self._role(actor)
+        new_area_ids = new_area_ids or set()
+        if [frame for frame in areas if frame.TaskId not in new_area_ids] and not can_create_area(role):
+            raise ColonyPermissionError("エリアの場所や大きさを変えられるのは課長以上です")
+        tasks = self.repository.list_tasks(self.tms.get_project().Id)
+        by_id = {task.Id: task for task in tasks}
+        children: dict[str, list[str]] = defaultdict(list)
+        for task in tasks:
+            if task.ParentTaskId and task.ParentTaskId in by_id:
+                children[task.ParentTaskId].append(task.Id)
+
+        def top_of(task_id: str) -> str:
+            current = task_id
+            for _ in range(256):
+                parent = by_id[current].ParentTaskId
+                if not parent or parent not in by_id:
+                    return current
+                current = parent
+            return current
+
+        heights: dict[str, int] = {}
+
+        def height_of(task_id: str, guard: int = 0) -> int:
+            if task_id in heights:
+                return heights[task_id]
+            value = 0
+            if guard < 64:
+                for child_id in children.get(task_id, []):
+                    value = max(value, height_of(child_id, guard + 1) + 1)
+            heights[task_id] = value
+            return value
+
+        stored = {
+            placement.TaskId: placement
+            for placement in self.repository.list_colony_placements()
+            if placement.TaskId in by_id
+        }
+        final = {
+            task_id: Rect(placement.X, placement.Y, placement.W, placement.H)
+            for task_id, placement in stored.items()
+            if placement.W is not None and placement.H is not None
+        }
+        rows: list[dict[str, Any]] = []
+        changed: list[str] = []
+        for frame, is_change in [(item, False) for item in keep.Areas] + [(item, True) for item in areas]:
+            if not is_change and frame.TaskId in stored:
+                # keep は自動で並んでいたものを固めるだけ。置き場所のあるものは keep では動かせない。
+                continue
+            if frame.TaskId not in new_area_ids:
+                if frame.TaskId not in by_id:
+                    raise UserInputError("エリアが見つかりません")
+                if top_of(frame.TaskId) != frame.TaskId:
+                    raise UserInputError("エリアにできるのは一番上のタスクだけです")
+            final[frame.TaskId] = Rect(frame.X, frame.Y, frame.W, frame.H)
+            if is_change:
+                changed.append(frame.TaskId)
+            rows.append({"TaskId": frame.TaskId, "X": frame.X, "Y": frame.Y, "W": frame.W, "H": frame.H})
+
+        spots: dict[str, tuple[float, float]] = {}
+        area_of: dict[str, str] = dict(extra_area_of or {})
+        for spot, is_change in [(item, False) for item in keep.Sweets] + [(item, True) for item in sweets]:
+            if spot.TaskId not in area_of:
+                task = by_id.get(spot.TaskId)
+                if task is None:
+                    raise UserInputError("お菓子のタスクが見つかりません")
+                area_of[spot.TaskId] = top_of(task.Id)
+                if is_change and not areas:
+                    # エリアごと動かすときは課長以上なので、中のお菓子は大きさを問わず一緒に動く。
+                    size = max(min(3, height_of(task.Id)), task.ColonySize or 0)
+                    if not can_move_sweet(role, size):
+                        lowest = next(r for r in ROLES if can_move_sweet(r, size))
+                        raise ColonyPermissionError(
+                            f"{SWEET_LABELS.get(size, 'このお菓子')}を動かせるのは{ROLE_LABELS[lowest]}以上です"
+                        )
+            placed = stored.get(spot.TaskId)
+            if not is_change and placed is not None:
+                # 置き場所のあるお菓子は保存し直さない。ただ、エリアを縮めるときに外へ出ないかは確かめる。
+                spots.setdefault(spot.TaskId, (placed.X, placed.Y))
+                continue
+            spots[spot.TaskId] = (spot.X, spot.Y)
+            rows.append({"TaskId": spot.TaskId, "X": spot.X, "Y": spot.Y, "W": None, "H": None})
+
+        problem = layout_problem(areas=final, changed_area_ids=changed, sweets=spots, area_of=area_of)
+        if problem:
+            raise UserInputError(problem)
+        # 同じタスクが keep と変更の両方にあれば、後に書いた変更が勝つ。
+        merged: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            merged[row["TaskId"]] = row
+        return list(merged.values())
 
     def assign(self, actor_id: str, task_id: str, assignee_id: str) -> None:
         actor = self._actor(actor_id)
@@ -479,4 +690,94 @@ class ColonyService:
             "Teams": teams,
             "Company": [month_value(everyone, month) for month in months],
             "CompanyMemberCount": len(everyone),
+        }
+
+    # ---- 成果（ランキングの4つの数字を、人・部屋の中・チーム同士で） ----
+
+    def achievements(self, viewer_id: str, year_month: str, period_months: int = 1) -> dict[str, Any]:
+        """巣の中で見せる成果。成果量・業務スピード・教育効率・教育時間をランキングと同じ数え方で出す。
+
+        人の数字はランキングと同じ公開の決まり: 数字ごとに会社全体で上位半分に入った人だけ見える。
+        本人はいつでも、社長は全員分を見られる。部屋の中の順位も、見えない人は名前も値も出さず人数だけ返す。
+        チームの数字は全員分を足す（今までの貢献と同じ）。チーム同士は成果量・教育時間を一人あたりで比べる。
+        """
+        viewer = self._actor(viewer_id)
+        users, summaries = self.tms._build_ranking_task_summaries(year_month, period_months)
+        accumulator = self.tms._new_ranking_accumulator()
+        for summary in summaries:
+            self.tms._apply_ranking_task_summary(accumulator, summary)
+        sums = {
+            user.Id: PersonSums(
+                UserId=user.Id,
+                OutputMinutes=accumulator.OutputVolumeByUser.get(user.Id, 0),
+                EffortMinutes=accumulator.EffortByUser.get(user.Id, 0),
+                EducationOutputMinutes=accumulator.EducationOutputByUser.get(user.Id, 0),
+                EducationEffortMinutes=accumulator.EducationEffortByUser.get(user.Id, 0),
+                TeachingMinutes=seconds_to_rounded_minutes(accumulator.TeachingSecondsByUser.get(user.Id, 0.0)),
+            )
+            for user in users
+        }
+        president = self._role(viewer) == "president"
+        values = {metric: {uid: person_value(s, metric) for uid, s in sums.items()} for metric in METRICS}
+        visible: dict[str, set[str]] = {}
+        company_rank: dict[str, dict[str, int]] = {}
+        for metric in METRICS:
+            published = apply_publication_rule(
+                [
+                    RankEntry(UserId=user.Id, UserName=display_user_name(user), Value=values[metric][user.Id])
+                    for user in users
+                ],
+                self_user_id=viewer.Id,
+                publish_all=president,
+            )
+            visible[metric] = {entry.UserId for entry in published}
+            company_rank[metric] = {entry.UserId: entry.Rank for entry in published}
+
+        people = [
+            {
+                "UserId": user.Id,
+                "Values": {m: (values[m][user.Id] if user.Id in visible[m] else None) for m in METRICS},
+                "Ranks": {m: company_rank[m].get(user.Id) for m in METRICS},
+            }
+            for user in users
+        ]
+
+        def ranking_inside(member_ids: list[str]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for metric in METRICS:
+                ranks = rank_of({uid: values[metric][uid] for uid in member_ids})
+                shown = sorted(
+                    (uid for uid in member_ids if uid in visible[metric]),
+                    key=lambda uid: (ranks[uid], uid),
+                )
+                result[metric] = {
+                    "Entries": [{"UserId": uid, "Rank": ranks[uid], "Value": values[metric][uid]} for uid in shown],
+                    "Hidden": len(member_ids) - len(shown),
+                }
+            return result
+
+        by_team: dict[str, list[str]] = defaultdict(list)
+        for member in self.repository.list_colony_team_members():
+            if member.UserId in sums:
+                by_team[member.TeamId].append(member.UserId)
+        teams = []
+        scores: dict[str, Score] = {}
+        for team in self.repository.list_colony_teams():
+            member_ids = sorted(set(by_team.get(team.Id, [])))
+            score = score_of([sums[uid] for uid in member_ids])
+            scores[team.Id] = score
+            teams.append({"TeamId": team.Id, "Score": score, "Members": ranking_inside(member_ids)})
+        # 誰もいない部屋は比べようがないので順位を付けない。
+        ranked = {tid: s for tid, s in scores.items() if s.MemberCount}
+        team_ranks = {metric: rank_of({tid: team_value(s, metric) for tid, s in ranked.items()}) for metric in METRICS}
+        for entry in teams:
+            entry["Ranks"] = {metric: team_ranks[metric].get(entry["TeamId"]) for metric in METRICS}
+        return {
+            "YearMonth": year_month,
+            "PeriodMonths": period_months,
+            "People": people,
+            "Teams": teams,
+            "RankedTeamCount": len(ranked),
+            "Company": score_of(list(sums.values())),
+            "Everyone": ranking_inside(sorted(sums)),
         }

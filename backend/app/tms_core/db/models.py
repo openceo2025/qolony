@@ -385,6 +385,30 @@ class ColonyTeamMember(Base):
     )
 
 
+class ColonyPlacement(Base):
+    """巣の外での置き場所。エリア（一番上のタスク）は枠の左上と大きさ、お菓子は中心の点。
+
+    行が無いタスクは自動で並べる。置いたり動かしたりしたものだけが、その場所に留まる。
+    """
+
+    __tablename__ = "ColonyPlacements"
+
+    TaskId: Mapped[str] = mapped_column(
+        String(36), ForeignKey("Tasks.Id", ondelete="CASCADE"), primary_key=True
+    )
+    X: Mapped[float] = mapped_column(Float, nullable=False)
+    Y: Mapped[float] = mapped_column(Float, nullable=False)
+    # エリアだけが持つ。お菓子は点なので空。
+    W: Mapped[float | None] = mapped_column(Float, nullable=True)
+    H: Mapped[float | None] = mapped_column(Float, nullable=True)
+    UpdatedByUserId: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("Users.Id", ondelete="SET NULL"), nullable=True
+    )
+    UpdateDate: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 PolicyText = Text
 
 

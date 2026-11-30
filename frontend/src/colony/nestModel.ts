@@ -257,6 +257,11 @@ export function pathBetween(layout: NestLayout, from: string, to: string): NestP
 }
 
 /** 部屋の床に並ぶ立ち位置。人数が多いと後ろの列ほど少し上に下がる。 */
+/** 部屋の主の立ち位置。奥の一段高い台の上に立ち、メンバーはその下の床に並ぶ（2026-11-28 社長要望）。 */
+export function leaderSpot(room: NestRoom): NestPoint {
+  return { x: room.x, y: room.y - 4 };
+}
+
 export function standingSpot(room: NestRoom, index: number, count: number): NestPoint {
   const perRow = Math.max(3, Math.floor((room.w - 60) / 42));
   const row = Math.floor(index / perRow);

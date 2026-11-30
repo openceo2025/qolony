@@ -6,6 +6,7 @@ import {
   ROOT_ROOM,
   STORAGE_ROOM,
   along,
+  leaderSpot,
   pathBetween,
   pathLength,
   roleAccessory,
@@ -16,6 +17,11 @@ import {
   type NestRoom,
 } from "./nestModel";
 import type { ColonyRole } from "../types";
+import type { NestScores, ScoreTag } from "./achievementView";
+
+/** これより寄ると人（アリ）の成果、引くとチーム（部屋）の成果を出す。アリの名前が出るのと同じ倍率。 */
+export const PERSON_ZOOM = 0.75;
+export type NestLevel = "team" | "person";
 
 export interface NestAnt {
   id: string;
@@ -35,6 +41,8 @@ export interface NestSceneState {
   roomOutput: Map<string, number>;
   companyOutput: number;
   teachingMinutes: number;
+  /** 成果の札。無いときは描かない。 */
+  scores?: NestScores | null;
 }
 
 export interface NestCallbacks {
@@ -45,6 +53,8 @@ export interface NestCallbacks {
   canDrop(antId: string, roomId: string): boolean;
   exit(): void;
   zoom(level: number): void;
+  /** 見ている段（チーム / 人）と、寄っているときに画面の中央にいちばん近い部屋。変わったときだけ呼ぶ。 */
+  view?(level: NestLevel, room: string | null): void;
 }
 
 interface Walker {
@@ -88,6 +98,8 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     active = false,
     lastZoom = -1,
     exitPull = 0;
+  let lastLevel: NestLevel | null = null,
+    lastNear: string | null = null;
   let pointer: NestPoint | null = null;
   let hoverAnt: string | null = null,
     hoverRoom: string | null = null;
@@ -270,7 +282,11 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
       const room = layout.byId.get(roomId);
       if (!room) continue;
       list.sort((a, b) => roleOrder.indexOf(a.role) - roleOrder.indexOf(b.role) || a.name.localeCompare(b.name, "ja"));
-      list.forEach((a, i) => spots.set(a.id, standingSpot(room, i, list.length)));
+      // 主は台の上、ほかのメンバーはその下の床に一列に並ぶ。
+      const leader = list.find((a) => a.id === room.leader);
+      const crew = leader ? list.filter((a) => a !== leader) : list;
+      if (leader) spots.set(leader.id, leaderSpot(room));
+      crew.forEach((a, i) => spots.set(a.id, standingSpot(room, i, crew.length)));
     }
     return { where, spots };
   }
@@ -318,21 +334,103 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     }
   }
 
-  function drawRoom(room: NestRoom, far: boolean, glow: boolean, chosen: boolean, output: number) {
+  /**
+   * 部屋と通路の空洞を掘る。縁（濃い土）を全部描いてから、中（明るい土）を全部描く。
+   * 1つずつ縁と中を描くと、後から描いた縁が先に描いた通路や部屋の中を横切り、
+   * つなぎ目が壁に見えていた（2026-11-28 社長指摘）。通路の中は部屋の床まで突き抜けて最後に描く。
+   */
+  function carve(tunnels: { points: NestPoint[]; w: number }[], rooms: NestRoom[]) {
+    const paths = tunnels
+      .filter((t) => t.points.length > 1)
+      .map((t) => {
+        const path = new Path2D();
+        path.moveTo(t.points[0].x, t.points[0].y);
+        for (const p of t.points.slice(1)) path.lineTo(p.x, p.y);
+        return { path, w: t.w };
+      });
     c.save();
-    // 部屋の空洞。床は平らに、天井は丸く。
+    // 地面より上へは掘らない。縦穴の丸い端と縁が、入口の上に弧になってはみ出していた（2026-11-28 社長指摘）。
     c.beginPath();
-    c.ellipse(room.x, room.y, room.w / 2, room.h / 2, 0, 0, Math.PI * 2);
+    c.rect(-1e6, 0, 2e6, 2e6);
+    c.clip();
+    c.lineCap = "round";
+    c.lineJoin = "round";
+    // 1. 縁
+    c.strokeStyle = roomEdge;
     c.fillStyle = roomEdge;
-    c.fill();
-    c.beginPath();
-    c.ellipse(room.x, room.y + 3, room.w / 2 - 7, room.h / 2 - 6, 0, 0, Math.PI * 2);
+    for (const t of paths) {
+      c.lineWidth = t.w + 12;
+      c.stroke(t.path);
+    }
+    for (const room of rooms) {
+      c.beginPath();
+      c.ellipse(room.x, room.y, room.w / 2, room.h / 2, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+    // 2. 部屋の中（床は平らに、天井は丸く）と床
     c.fillStyle = roomFill;
-    c.fill();
-    c.beginPath();
-    c.ellipse(room.x, room.y + room.h / 2 - 12, room.w / 2 - 26, 9, 0, 0, Math.PI * 2);
+    for (const room of rooms) {
+      c.beginPath();
+      c.ellipse(room.x, room.y + 3, room.w / 2 - 7, room.h / 2 - 6, 0, 0, Math.PI * 2);
+      c.fill();
+    }
     c.fillStyle = "#e2bd85";
+    for (const room of rooms) {
+      c.beginPath();
+      c.ellipse(room.x, room.y + room.h / 2 - 12, room.w / 2 - 26, 9, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+    // 3. 通路の中。部屋と同じ色で、縁と床を突き抜けてつながって見えるようにする。
+    c.strokeStyle = roomFill;
+    for (const t of paths) {
+      c.lineWidth = t.w;
+      c.stroke(t.path);
+    }
+    c.restore();
+  }
+
+  /** 順位のメダルと値の札。k は引いたときに読める大きさへ広げる倍率。 */
+  function scorePlate(x: number, y: number, tag: ScoreTag, k: number) {
+    c.save();
+    c.translate(x, y);
+    c.scale(k, k);
+    c.font = "bold 14px 'Yu Gothic UI',sans-serif";
+    const textW = Math.min(150, c.measureText(tag.text).width);
+    const w = 34 + textW + 10;
+    c.beginPath();
+    c.roundRect(0, -14, w, 28, 14);
+    c.fillStyle = "#2f1c10e8";
     c.fill();
+    c.strokeStyle = "#c9935a";
+    c.lineWidth = 1.5;
+    c.stroke();
+    const medal = tag.rank === 1 ? "#e9bb3f" : tag.rank === 2 ? "#c9cfd4" : tag.rank === 3 ? "#cf8f52" : "#8a6a4c";
+    c.beginPath();
+    c.arc(14, 0, 11, 0, Math.PI * 2);
+    c.fillStyle = medal;
+    c.fill();
+    c.fillStyle = tag.rank && tag.rank <= 3 ? "#3a2412" : "#fff1d6";
+    c.font = "bold 12px 'Segoe UI',sans-serif";
+    c.textAlign = "center";
+    c.fillText(tag.rank ? String(tag.rank) : "-", 14, 4.5);
+    c.fillStyle = "#ffe9bf";
+    c.font = "bold 14px 'Yu Gothic UI',sans-serif";
+    c.textAlign = "left";
+    c.fillText(tag.text, 30, 5, 150);
+    c.restore();
+  }
+
+  function drawRoom(
+    room: NestRoom,
+    far: boolean,
+    glow: boolean,
+    chosen: boolean,
+    output: number,
+    tag?: ScoreTag,
+    tagScale = 1,
+  ) {
+    c.save();
+    // 空洞は carve() で掘ってある。ここでは光・扉・食べ物の山・看板だけを描く。
     if (glow || chosen) {
       c.lineWidth = chosen ? 5 : 4;
       c.strokeStyle = chosen ? "#2f7d6f" : "#f8f1c8";
@@ -352,6 +450,18 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
       c.font = "bold 30px 'Yu Gothic UI',sans-serif";
       c.textAlign = "center";
       c.fillText(String(room.members.length), room.x, room.y + 10);
+    }
+    if (room.leader && !far) {
+      // 主が立つ奥の台。メンバーが並ぶ床より一段高い。
+      const p = leaderSpot(room);
+      c.beginPath();
+      c.ellipse(p.x, p.y + 8, 36, 10, 0, 0, Math.PI * 2);
+      c.fillStyle = "#c89a62";
+      c.fill();
+      c.beginPath();
+      c.ellipse(p.x, p.y + 2, 36, 9, 0, 0, Math.PI * 2);
+      c.fillStyle = "#e9c792";
+      c.fill();
     }
     // 食べ物の山（今月運び込んだ量）。部屋の右隅に積もる。
     if (output > 0 && room.id !== STORAGE_ROOM && room.id !== NURSERY_ROOM) pile(room.x + room.w / 2 - 52, room.y + room.h / 2 - 14, output, 24);
@@ -375,6 +485,8 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     c.textAlign = "left";
     c.fillText(label, room.x - boardW / 2 + 34, signY + 6, 260);
     c.restore();
+    // チーム同士の順位と値。看板の右に出す。
+    if (tag) scorePlate(room.x + boardW / 2 + 8, signY, tag, tagScale);
   }
 
   function pile(x: number, y: number, minutes: number, cap: number) {
@@ -396,23 +508,6 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     }
   }
 
-  function drawTunnel(points: NestPoint[], widthPx: number) {
-    if (points.length < 2) return;
-    c.save();
-    c.lineCap = "round";
-    c.lineJoin = "round";
-    c.beginPath();
-    c.moveTo(points[0].x, points[0].y);
-    for (const p of points.slice(1)) c.lineTo(p.x, p.y);
-    c.strokeStyle = roomEdge;
-    c.lineWidth = widthPx + 12;
-    c.stroke();
-    c.strokeStyle = "#e7c391";
-    c.lineWidth = widthPx;
-    c.stroke();
-    c.restore();
-  }
-
   function render(time: number) {
     if (!active) return;
     const dt = last ? Math.min(70, time - last) : 16;
@@ -420,10 +515,10 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     const blend = 1 - Math.exp(-dt / 90);
     z = 1 / lerp(1 / z, 1 / target, blend);
     cam = { x: lerp(cam.x, goal.x, blend), y: lerp(cam.y, goal.y, blend) };
-    const level = Math.round(z * 100);
-    if (level !== lastZoom) {
-      lastZoom = level;
-      cb.zoom(level);
+    const zoomLevel = Math.round(z * 100);
+    if (zoomLevel !== lastZoom) {
+      lastZoom = zoomLevel;
+      cb.zoom(zoomLevel);
     }
     const state = read();
     const { layout } = state;
@@ -477,22 +572,49 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
       if (p.y > 10 && Math.abs(p.x - cam.x) < halfW + 20 && Math.abs(p.y - cam.y) < halfH + 20) stone(c, p.x, p.y, p.s);
 
     const far = base * z < 0.42;
-    // 入口から社長室への縦穴と、食料庫・育児室への横穴。
-    drawTunnel(layout.shaft, 50);
-    drawTunnel([{ x: 0, y: layout.storage.y }, { x: layout.storage.x, y: layout.storage.y }], 40);
-    drawTunnel([{ x: 0, y: layout.nursery.y }, { x: layout.nursery.x, y: layout.nursery.y }], 40);
-    for (const tunnel of layout.tunnels) drawTunnel(tunnel.points, 40);
+    const level: NestLevel = base * z >= PERSON_ZOOM ? "person" : "team";
+    const scores = state.scores ?? null;
+    // 入口から社長室への縦穴と、食料庫・育児室への横穴、部屋どうしをつなぐ通路。
+    const seen = (room: NestRoom) =>
+      Math.abs(room.x - cam.x) <= halfW + room.w && Math.abs(room.y - cam.y) <= halfH + room.h + 60;
+    const shown = layout.rooms.filter(seen);
+    carve(
+      [
+        { points: layout.shaft, w: 50 },
+        { points: [{ x: 0, y: layout.storage.y }, { x: layout.storage.x, y: layout.storage.y }], w: 40 },
+        { points: [{ x: 0, y: layout.nursery.y }, { x: layout.nursery.x, y: layout.nursery.y }], w: 40 },
+        ...layout.tunnels.map((tunnel) => ({ points: tunnel.points, w: 40 })),
+      ],
+      [...shown, layout.storage, layout.nursery],
+    );
     // 入口の穴
     oval(c, 0, -2, 46, 12, "#3d2416");
     oval(c, 0, -5, 38, 8, "#24150d");
 
-    for (const room of layout.rooms) {
-      if (Math.abs(room.x - cam.x) > halfW + room.w || Math.abs(room.y - cam.y) > halfH + room.h + 60) continue;
+    for (const room of shown) {
       const draggingAnt = drag?.ant && drag.moved ? drag.ant : null;
       const glow = draggingAnt
         ? room.id !== ROOT_ROOM && cb.canDrop(draggingAnt, room.id)
         : !!state.accept?.has(room.id) || hoverRoom === room.id;
-      drawRoom(room, far, glow, state.focus === room.id, state.roomOutput.get(room.id) ?? 0);
+      const tag = level === "team" && room.id !== ROOT_ROOM ? scores?.rooms.get(room.id) : undefined;
+      drawRoom(room, far, glow, state.focus === room.id, state.roomOutput.get(room.id) ?? 0, tag, clamp(0.6 / (base * z), 1, 3.2));
+    }
+    // 寄っているときは、画面の中央にいちばん近い部屋の中の順位を出す（React 側の順位表）。
+    let near: string | null = null;
+    if (level === "person") {
+      let best = Infinity;
+      for (const room of shown) {
+        const d = Math.hypot(room.x - cam.x, room.y - cam.y);
+        if (d < best) {
+          best = d;
+          near = room.id;
+        }
+      }
+    }
+    if (level !== lastLevel || near !== lastNear) {
+      lastLevel = level;
+      lastNear = near;
+      cb.view?.(level, near);
     }
     // 食料庫: 会社全体で運び込んだエサが積もる。
     drawRoom(layout.storage, false, hoverRoom === STORAGE_ROOM, state.focus === STORAGE_ROOM, 0);
@@ -530,7 +652,25 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
         c.stroke();
       }
       ant(c, w.p.x, w.p.y, walking ? w.face : (w.offset > 0.5 ? 1 : -1) * (sway > 0.5 && sway < 0.55 ? -1 : 1), phase, mode, roleAccessory[a.role], 1.05);
-      if (z * base > 0.75 || state.selected === a.id || hoverAnt === a.id) {
+      // 寄っているときは、頭の上に部屋の中の順位と値（見えない人は出さない）。社長室にいるアリは会社全体の順位。
+      const tag = level === "person" && !walking ? scores?.ants.get(a.id) : undefined;
+      if (tag) {
+        const rank = w.room === ROOT_ROOM ? tag.rank : scores?.inRoom.get(w.room)?.get(a.id) ?? null;
+        const text = (rank ? `${rank}位 ` : "") + tag.text;
+        c.font = "bold 11px 'Yu Gothic UI',sans-serif";
+        const tw = c.measureText(text).width + 14;
+        c.beginPath();
+        c.roundRect(w.p.x - tw / 2, w.p.y - 66, tw, 17, 8.5);
+        c.fillStyle = rank === 1 ? "#e9bb3f" : rank === 2 ? "#dfe3e6" : rank === 3 ? "#e4a96f" : "#fff4dc";
+        c.fill();
+        c.strokeStyle = "#7d522c";
+        c.lineWidth = 1;
+        c.stroke();
+        c.fillStyle = "#3a2412";
+        c.textAlign = "center";
+        c.fillText(text, w.p.x, w.p.y - 53.5);
+      }
+      if (z * base > PERSON_ZOOM || state.selected === a.id || hoverAnt === a.id) {
         c.font = `${state.selected === a.id ? "bold " : ""}12px 'Yu Gothic UI',sans-serif`;
         c.textAlign = "center";
         c.fillStyle = "#3c2418";
@@ -574,6 +714,8 @@ export function mountNest(canvas: HTMLCanvasElement, read: () => NestSceneState,
     enter() {
       resize();
       walkers.clear();
+      // 潜り直したら、見ている段をもう一度知らせる。
+      lastLevel = null;
       const root = read().layout.byId.get(ROOT_ROOM)!;
       cam = { x: 0, y: -60 };
       z = 1.4;

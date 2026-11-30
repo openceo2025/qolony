@@ -1410,6 +1410,10 @@ export default function App(): JSX.Element {
     );
   };
 
+  const saveTaskName = (taskId: string, name: string) =>
+    runOptimisticTaskAction(taskId, { Name: name },
+      (revision) => api.renameTask(taskId, selectedUserId, name, revision), "名前を変えました");
+
   const saveTaskMemo = (taskId: string, memo: string) =>
     runOptimisticTaskAction(taskId, { Memo: memo },
       (revision) => api.setMemo(taskId, selectedUserId, memo, revision), "メモを保存しました");
@@ -1785,6 +1789,7 @@ export default function App(): JSX.Element {
             users={users}
             members={membersQuery.data ?? []}
             project={metaQuery.data?.project}
+            holidays={metaQuery.data?.holidays}
             user={selectedUser}
             timer={todaySummaryQuery.data?.ActiveTimer ?? null}
             selectedId={selectedTaskId}
@@ -1797,6 +1802,7 @@ export default function App(): JSX.Element {
             onSaveMemo={saveTaskMemo}
             onSaveEstimate={saveTaskEstimate}
             onSaveDue={saveTaskDueDate}
+            onRename={saveTaskName}
             onCreate={createColonyTask}
             onRefresh={() => void invalidateAll()}
           />

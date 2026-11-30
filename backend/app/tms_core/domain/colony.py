@@ -148,6 +148,84 @@ def can_set_role(
     return any(team_id in scope for team_id in target_team_ids)
 
 
+def can_move_sweet(role: str | None, size: int) -> bool:
+    """置き場所を変えられるのは、その大きさのお菓子を置ける人と、エリアを編集できる人（課長以上）。"""
+    return can_place_sweet(role, size) or can_create_area(role)
+
+
+# ---- 巣の外の置き場所（2026-11-28）----
+# エリアは利用者が格子の上で場所と大きさを決める。お菓子を1つ置ける最小の広さより小さくはしない。
+AREA_MIN_W = 300.0
+AREA_MIN_H = 260.0
+# 座標の上限。壊れた値で地図が果てしなく広がらないようにする。
+GROUND_LIMIT = 60_000.0
+
+
+@dataclass(frozen=True)
+class Rect:
+    X: float
+    Y: float
+    W: float
+    H: float
+
+    def contains(self, x: float, y: float) -> bool:
+        return self.X <= x <= self.X + self.W and self.Y <= y <= self.Y + self.H
+
+    def overlaps(self, other: "Rect") -> bool:
+        # 辺が接するだけなら重なりにしない（格子にそろえて隣に並べられるように）。
+        return (
+            self.X < other.X + other.W
+            and other.X < self.X + self.W
+            and self.Y < other.Y + other.H
+            and other.Y < self.Y + self.H
+        )
+
+
+# 巣の入口のまわり。ここにはエリアを置かない（model.ts の nest と liveModel.ts の packAroundNest と同じ範囲）。
+NEST_ZONE = Rect(X=-230.0, Y=18.0 - 150.0, W=460.0, H=300.0)
+
+
+def layout_problem(
+    *,
+    areas: dict[str, Rect],
+    changed_area_ids: Iterable[str],
+    sweets: dict[str, tuple[float, float]],
+    area_of: dict[str, str],
+) -> str | None:
+    """置き場所の変更で壊れるものがあれば、利用者に見せる理由を返す。
+
+    - areas: 変更後のすべてのエリアの枠
+    - sweets: 今回動かしたお菓子（エリアを動かしたときは、その中のお菓子すべて）
+    - area_of: お菓子 → 属するエリア
+    お菓子のあるエリアは、お菓子が外に出るほど縮められない（2026-11-28 社長要望）。
+    """
+    changed = [area_id for area_id in changed_area_ids if area_id in areas]
+    for area_id in changed:
+        rect = areas[area_id]
+        values = (rect.X, rect.Y, rect.W, rect.H)
+        if any(value != value or abs(value) > GROUND_LIMIT for value in values):
+            return "エリアの場所が地図の外です"
+        if rect.W < AREA_MIN_W or rect.H < AREA_MIN_H:
+            return "エリアはお菓子を1つ置ける広さより小さくできません"
+        if rect.overlaps(NEST_ZONE):
+            return "巣の入口のまわりにはエリアを置けません"
+        for other_id, other in areas.items():
+            if other_id != area_id and rect.overlaps(other):
+                return "ほかのエリアと重なります。重ならない場所にしてください"
+    changed_set = set(changed)
+    for sweet_id, (x, y) in sweets.items():
+        if x != x or y != y or abs(x) > GROUND_LIMIT or abs(y) > GROUND_LIMIT:
+            return "お菓子の場所が地図の外です"
+        area_id = area_of.get(sweet_id)
+        rect = areas.get(area_id) if area_id else None
+        if rect is None or rect.contains(x, y):
+            continue
+        if area_id in changed_set:
+            return "お菓子のあるところより小さくはできません。先にお菓子を動かしてください"
+        return "お菓子は自分のエリアの中に置いてください（別のエリアへは移せません）"
+    return None
+
+
 def is_ancestor(team_id: str, maybe_descendant_id: str | None, teams: Iterable[TeamNode]) -> bool:
     """部屋の付け替えで輪ができないかを調べる。"""
     parents = {team.Id: team.ParentTeamId for team in teams}

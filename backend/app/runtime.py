@@ -9,6 +9,7 @@ from app.iquavis.sync import IQuavisSyncService
 from app.tms_core.config import Settings, load_settings
 from app.tms_core.db.repository import TmsRepository
 from app.tms_core.db.session import create_session_factory, create_sqlite_engine
+from app.tms_core.services.board import BoardService
 from app.tms_core.services.bootstrap import bootstrap_data, run_migrations
 from app.tms_core.services.colony import ColonyService
 from app.tms_core.services.core import TmsService
@@ -24,6 +25,7 @@ class Runtime:
     repository: TmsRepository
     iquavis_sync: IQuavisSyncService
     colony: ColonyService
+    board: BoardService
 
 
 def settings_path(root_dir: Path) -> Path:
@@ -84,4 +86,5 @@ def build_runtime(root_dir: Path) -> Runtime:
         repository=repository,
         iquavis_sync=iquavis_sync,
         colony=ColonyService(repository=repository, tms=service),
+        board=BoardService(repository=repository, tms=service),
     )

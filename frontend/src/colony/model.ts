@@ -79,8 +79,38 @@ export interface Food extends Point {
   task?: { progress: number; signal: string; status: string; planned: string; outputs: string };
   /** 実タスクのお菓子だけが持つ。どこまで割れて、どこが欠けたか。 */
   bits?: SweetBits;
+  /** 実際の進み具合と、今日の終わりまでに進んでいるはずの進み具合（0〜100）。円グラフに使う。 */
+  pace?: { actual: number; planned: number };
   /** 当たり判定と吹き出しの基準にする大きさ。無ければ artSize。 */
   size?: number;
+  /** 落としたばかりで、名前を入れる前のお菓子（まだ保存していない）。 */
+  draft?: boolean;
+}
+export interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+/** エリアの中のお菓子の置き場所。 */
+export interface AreaSweet extends Point {
+  id: string;
+  /** 食べ終えた（完了・中止）。エリアを縮めるときの邪魔にしない。 */
+  done: boolean;
+  /** 置き場所が保存されているか（false = 自動で並べた）。 */
+  placed: boolean;
+}
+/** 地面のエリア（一番上のタスク）の枠。編集のときの当たり判定と、縮められる限界に使う。 */
+export interface AreaFrame {
+  id: string;
+  name: string;
+  box: Box;
+  /** 中のお菓子。エリアを動かすと一緒に動く。 */
+  sweets: AreaSweet[];
+  /** まだ食べ終えていないお菓子が占める範囲。ここより内側へは縮められない。 */
+  contents: Box | null;
+  /** 利用者が置いた枠か（false = 自動で並べた）。 */
+  placed: boolean;
 }
 /** 実タスクの地図で、お菓子のまわりにいるアリ。担当者 × お菓子で1匹。 */
 export interface CrewAnt {
@@ -111,6 +141,8 @@ export interface Mark {
 
 interface AreaProgress {
   percent: number | null;
+  /** 今日の終わりまでに進んでいるはずの進み具合（0〜100）。分からないときは無い。 */
+  planned?: number;
   count: number;
   active: number;
   completed: number;
@@ -139,7 +171,7 @@ export interface World {
   receipts?: { origin: Point; estimateMH: number }[];
   credits: Record<string, number>;
   accessories: Record<string, Accessory>;
-  project?: { members: Record<string, ColonyMember>; extent: Point; crew?: CrewAnt[] };
+  project?: { members: Record<string, ColonyMember>; extent: Point; crew?: CrewAnt[]; areas?: AreaFrame[] };
 }
 export const hour = 3600000;
 export const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);

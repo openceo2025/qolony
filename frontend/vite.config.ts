@@ -11,7 +11,7 @@ export default defineConfig({
     }
   },
   build: {
-    rollupOptions: { input: { app: "index.html", colony: "colony.html" } },
+    rollupOptions: { input: { app: "index.html", colony: "colony.html", board: "board.html" } },
     outDir: "dist",
     emptyOutDir: true
   }

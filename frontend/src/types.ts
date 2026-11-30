@@ -56,6 +56,8 @@ export interface MetaResponse {
   top_manager_id: string;
   project: Project;
   split_templates: SplitTemplate[];
+  /** 休日（YYYY-MM-DD）。土日は含まない。古いサーバーは返さない。 */
+  holidays?: string[];
   has_matplotlib: boolean;
   ui: UiLocale;
   /** 任意の iQUAVIS 連携が設定されているか。古いサーバーは返さないので未定義は「使う」として扱う。 */
@@ -599,8 +601,37 @@ export interface ColonyPolicy {
   Points: [number, number][];
 }
 
+/** 巣の外の置き場所。エリアは左上と大きさ（W/H あり）、お菓子は中心の点（W/H は null）。 */
+export interface ColonyPlacement {
+  X: number;
+  Y: number;
+  W: number | null;
+  H: number | null;
+}
+
+/** API へ送るエリアの枠。 */
+export interface ColonyFrame {
+  task_id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+/** API へ送るお菓子の置き場所。 */
+export interface ColonySpot {
+  task_id: string;
+  x: number;
+  y: number;
+}
+/** いま画面に見えている位置。自動で並んでいたものを固め、置いたもの以外が跳ねないようにする。 */
+export interface ColonyKeep {
+  areas: ColonyFrame[];
+  sweets: ColonySpot[];
+}
+
 export interface ColonyOrg {
   ViewerRole: ColonyRole;
+  Placements: Record<string, ColonyPlacement>;
   Roles: Record<string, ColonyRole>;
   RoleLabels: Record<ColonyRole, string>;
   SweetLabels: Record<string, string>;
@@ -631,4 +662,39 @@ export interface ColonyContributions {
   Teams: { TeamId: string; MemberCount: number; Months: ColonyMonthValue[]; PerPersonOutputMinutes: number[] }[];
   Company: ColonyMonthValue[];
   CompanyMemberCount: number;
+}
+
+/** 巣の中で見せる成果。ランキングと同じ4つの数字。 */
+export type ColonyMetric = "OutputVolume" | "WorkSpeed" | "EducationEfficiency" | "TeachingTime";
+export interface ColonyScore {
+  MemberCount: number;
+  /** 分 */
+  OutputVolume: number;
+  OutputPerPerson: number;
+  WorkSpeed: number;
+  EducationEfficiency: number;
+  /** 分 */
+  TeachingTime: number;
+  TeachingPerPerson: number;
+}
+/** 部屋の中（または会社全体）の順位。公開されない人は名前も値も無く、人数だけ Hidden に入る。 */
+export interface ColonyRoomRanking {
+  Entries: { UserId: string; Rank: number; Value: number }[];
+  Hidden: number;
+}
+export interface ColonyAchievements {
+  YearMonth: string;
+  PeriodMonths: number;
+  /** 見えない数字は null。Ranks は会社全体での順位（見えない人は null）。 */
+  People: { UserId: string; Values: Record<ColonyMetric, number | null>; Ranks: Record<ColonyMetric, number | null> }[];
+  Teams: {
+    TeamId: string;
+    Score: ColonyScore;
+    /** チーム同士の順位。成果量・教育時間は一人あたりで比べる。誰もいない部屋は null。 */
+    Ranks: Record<ColonyMetric, number | null>;
+    Members: Record<ColonyMetric, ColonyRoomRanking>;
+  }[];
+  RankedTeamCount: number;
+  Company: ColonyScore;
+  Everyone: Record<ColonyMetric, ColonyRoomRanking>;
 }

@@ -19,7 +19,7 @@ import {
   sweets,
 } from "./model";
 import type { Accessory, Action, Food, Kind, Point, World } from "./model";
-import { mountScene } from "./scene";
+import { mountScene, type SceneState } from "./scene";
 import { commit, openWorld, watchWorld } from "./store";
 import "./style.css";
 
@@ -83,13 +83,14 @@ function App() {
     annotationLayer = useRef<HTMLDivElement>(null),
     scene = useRef<ReturnType<typeof mountScene> | null>(null);
   const chosen = world.foods.find((f) => f.id === selected);
-  const state = useRef({ world, selected, actor, draft: [] as Point[], tool: false });
+  const state = useRef<SceneState>({ world, selected, actor, draft: [], tool: null });
   state.current = {
     world,
     selected,
     actor,
     draft: tool && tool.type !== "place" ? tool.points : [],
-    tool: !!tool,
+    // PoC は線を点のクリックで打つ。"chalk" ならクリックが pick に届く。
+    tool: tool ? "chalk" : null,
   };
   const pick = useRef<(p: Point, id: string | null) => void>(() => {});
   useEffect(() => {

@@ -12,7 +12,27 @@ import {
   roleOrder,
   type NestLayout,
 } from "../colony/nestModel";
-import type { ColonyContributions, ColonyMonthValue, ColonyOrg, ColonyRole, User } from "../types";
+import {
+  METRICS,
+  formatMetric,
+  metricHelp,
+  metricLabel,
+  periodOptions,
+  roomBoard,
+  teamBoard,
+  teamFigure,
+  type BoardRow,
+} from "../colony/achievementView";
+import type { NestLevel } from "../colony/nestScene";
+import type {
+  ColonyAchievements,
+  ColonyContributions,
+  ColonyMetric,
+  ColonyMonthValue,
+  ColonyOrg,
+  ColonyRole,
+  User,
+} from "../types";
 
 export const lastOf = <T,>(list: T[] | undefined): T | undefined => (list ? list[list.length - 1] : undefined);
 const mh = (minutes: number) => (minutes / 60).toLocaleString("ja-JP", { maximumFractionDigits: 1 });
@@ -121,6 +141,11 @@ interface CardBase {
   users: User[];
   viewer: string;
   contributions: ColonyContributions | undefined;
+  /** ランキングと同じ4つの数字。順位表で選んでいる期間のもの。 */
+  achievements: ColonyAchievements | undefined;
+  /** 順位表で選んでいる数字。部屋の中の並びもこれで決める。 */
+  metric: ColonyMetric;
+  periodLabel: string;
   busy: boolean;
   onClose: () => void;
   onSelectAnt: (id: string) => void;
@@ -146,6 +171,10 @@ export function AntCard({
   const rooms = org.Teams.filter((team) => team.MemberIds.includes(userId));
   const person = contributions?.People.find((p) => p.UserId === userId);
   const nowValue: ColonyMonthValue | undefined = lastOf(person?.Months);
+  const scores = base.achievements?.People.find((p) => p.UserId === userId);
+  const roomRank = (teamId: string) =>
+    base.achievements?.Teams.find((t) => t.TeamId === teamId)?.Members[base.metric].Entries.find((e) => e.UserId === userId)
+      ?.Rank;
   const room = focusRoom ? layout.byId.get(focusRoom) : undefined;
   const inFocus = !!room && room.id !== ROOT_ROOM && room.members.includes(userId);
   return (
@@ -167,19 +196,23 @@ export function AntCard({
               <EmblemIcon name={team.Emblem} size={16} />
               {team.Name}
               {team.LeaderUserId === userId && <em>主</em>}
+              {roomRank(team.Id) && <b className="chip-rank">{roomRank(team.Id)}位</b>}
             </span>
           ))
         ) : (
           <span className="nest-chip muted">まだどの部屋にも所属していません</span>
         )}
       </div>
+      {scores && (
+        <FourMetrics
+          title={`成果（${base.periodLabel}・会社での順位）`}
+          values={scores.Values}
+          ranks={scores.Ranks}
+          chosen={base.metric}
+        />
+      )}
       {person?.Visible && nowValue && contributions ? (
         <>
-          <div className="nest-stats">
-            <Stat label="今月運び込んだエサ" value={mh(nowValue.OutputMinutes)} unit="MH" />
-            <Stat label="速さ" value={nowValue.WorkSpeed.toLocaleString("ja-JP", { maximumFractionDigits: 2 })} />
-            <Stat label="教えた時間" value={String(nowValue.TeachingMinutes)} unit="分" />
-          </div>
           <MonthBars
             label="過去6か月に運び込んだエサ"
             months={contributions.Months}
@@ -263,6 +296,8 @@ export function RoomCard({
   if (!room) return null;
   const root = room.id === ROOT_ROOM;
   const stats = contributions?.Teams.find((t) => t.TeamId === roomId);
+  const team = base.achievements?.Teams.find((t) => t.TeamId === roomId);
+  const ranked = new Map((team?.Members[base.metric].Entries ?? []).map((e) => [e.UserId, e]));
   const editable = !root && canEditRoom(org.Permissions, roomId);
   const manageable = !root && canManageRoom(org.ViewerRole, base.viewer, roomId, layout, org.Permissions);
   const hasChildren = layout.rooms.some((r) => r.parent === roomId);
@@ -315,13 +350,27 @@ export function RoomCard({
           ×
         </button>
       </div>
+      {!root && team && base.achievements && (
+        <div className="four-metrics">
+          <small>
+            チームの成果（{base.periodLabel}・{base.achievements.RankedTeamCount}チーム中の順位）
+          </small>
+          <div className="four-grid">
+            {METRICS.map((m) => {
+              const figure = teamFigure(m, team.Score);
+              return (
+                <div key={m} className={"metric-cell" + (m === base.metric ? " chosen" : "")} title={metricHelp[m]}>
+                  <small>{metricLabel[m]}</small>
+                  <b>{figure.main}</b>
+                  <em>{team.Ranks[m] ? `${team.Ranks[m]}位` : "—"}</em>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
       {!root && stats && contributions && (
         <>
-          <div className="nest-stats">
-            <Stat label="今月の合計" value={mh(lastOf(stats.Months)?.OutputMinutes ?? 0)} unit="MH" />
-            <Stat label="一人あたり" value={mh(lastOf(stats.PerPersonOutputMinutes) ?? 0)} unit="MH" />
-            <Stat label="教えた時間" value={String(lastOf(stats.Months)?.TeachingMinutes ?? 0)} unit="分" />
-          </div>
           <MonthBars
             label="チームが運び込んだエサ（棒=合計、線=一人あたり）"
             months={contributions.Months}
@@ -334,20 +383,38 @@ export function RoomCard({
           </p>
         </>
       )}
+      {!root && team && <small className="nest-list-title">部屋の中の順位（{metricLabel[base.metric]}）</small>}
       <ul className="nest-members">
-        {people.map((u) => {
+        {(team
+          ? [...people].sort(
+              (a, b) =>
+                (ranked.get(a.Id)?.Rank ?? Infinity) - (ranked.get(b.Id)?.Rank ?? Infinity) ||
+                a.Name.localeCompare(b.Name, "ja"),
+            )
+          : people
+        ).map((u) => {
           const p = contributions?.People.find((item) => item.UserId === u.Id);
           const role = org.Roles[u.Id] ?? "member";
+          const entry = ranked.get(u.Id);
           return (
             <li key={u.Id}>
               <button type="button" onClick={() => base.onSelectAnt(u.Id)}>
+                {team && <RankMedal rank={entry?.Rank ?? null} />}
                 <AntPortrait role={role} size={28} />
                 <span>
                   {u.Name}
                   {room.leader === u.Id && <em> 主</em>}
                   <small>{roleLabel[role]}</small>
                 </span>
-                <b>{p?.Visible ? `${mh(lastOf(p.Months)?.OutputMinutes ?? 0)}MH` : "非公開"}</b>
+                <b>
+                  {team
+                    ? entry
+                      ? formatMetric(base.metric, entry.Value)
+                      : "非公開"
+                    : p?.Visible
+                      ? `${mh(lastOf(p.Months)?.OutputMinutes ?? 0)}MH`
+                      : "非公開"}
+                </b>
               </button>
             </li>
           );
@@ -450,6 +517,174 @@ export function StoreCard({ kind, ...base }: CardBase & { kind: "storage" | "nur
         )
       ) : (
         <p className="nest-note">数字を読み込み中…</p>
+      )}
+    </aside>
+  );
+}
+
+export function RankMedal({ rank }: { rank: number | null }) {
+  return <span className={"rank-medal" + (rank && rank <= 3 ? " r" + rank : "")}>{rank ?? "–"}</span>;
+}
+
+/** 人の4つの数字。見えない数字は「非公開」。chosen は順位表で選んでいる数字（枠で目立たせる）。 */
+function FourMetrics({
+  title,
+  values,
+  ranks,
+  chosen,
+}: {
+  title: string;
+  values: Record<ColonyMetric, number | null>;
+  ranks: Record<ColonyMetric, number | null>;
+  chosen: ColonyMetric;
+}) {
+  return (
+    <div className="four-metrics">
+      <small>{title}</small>
+      <div className="four-grid">
+        {METRICS.map((m) => {
+          const value = values[m];
+          return (
+            <div key={m} className={"metric-cell" + (m === chosen ? " chosen" : "")} title={metricHelp[m]}>
+              <small>{metricLabel[m]}</small>
+              <b>{value === null ? "非公開" : formatMetric(m, value)}</b>
+              <em>{value !== null && ranks[m] ? `${ranks[m]}位` : ""}</em>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 巣の中の順位表。引いているときはチーム同士、寄っているときは画面の中央の部屋の中の順位を出す。
+ * 数字はランキングと同じ4つ。人の数字はランキングと同じ公開の決まり（上位半分と本人、社長は全部）。
+ */
+export function NestBoard({
+  data,
+  loading,
+  level,
+  roomId,
+  metric,
+  onMetric,
+  period,
+  onPeriod,
+  org,
+  layout,
+  users,
+  viewer,
+  onSelectAnt,
+  onSelectRoom,
+}: {
+  data: ColonyAchievements | undefined;
+  loading: boolean;
+  level: NestLevel;
+  roomId: string | null;
+  metric: ColonyMetric;
+  onMetric: (metric: ColonyMetric) => void;
+  period: number;
+  onPeriod: (months: number) => void;
+  org: ColonyOrg;
+  layout: NestLayout;
+  users: User[];
+  viewer: string;
+  onSelectAnt: (id: string) => void;
+  onSelectRoom: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const teamView = level === "team";
+  const room = roomId && roomId !== ROOT_ROOM ? layout.byId.get(roomId) : undefined;
+  const people = data && !teamView ? roomBoard(data, metric, room ? room.id : null) : null;
+  const rows: BoardRow[] = data ? (teamView ? teamBoard(data, metric) : people!.rows) : [];
+  const title = teamView ? "チームの順位" : room ? `${room.name}の中の順位` : "会社全体の順位";
+  return (
+    <aside className={"nest-board" + (open ? "" : " folded")} aria-label="成果の順位">
+      <div className="board-head">
+        <div>
+          <h3>{title}</h3>
+          <small>{teamView ? "寄ると部屋の中の順位に切り替わります" : "引くとチーム同士の順位に切り替わります"}</small>
+        </div>
+        <button type="button" className="tool-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "たたむ" : "ひらく"}
+        </button>
+      </div>
+      {open && (
+        <>
+          <div className="board-metrics" role="tablist" aria-label="成果の数字">
+            {METRICS.map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="tab"
+                aria-selected={m === metric}
+                className={m === metric ? "on" : ""}
+                title={metricHelp[m]}
+                onClick={() => onMetric(m)}
+              >
+                {metricLabel[m]}
+              </button>
+            ))}
+          </div>
+          <label className="board-period">
+            期間
+            <select value={period} onChange={(e) => onPeriod(Number(e.target.value))}>
+              {periodOptions.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!data ? (
+            <p className="nest-note">{loading ? "数字を読み込み中…" : "数字を読み込めませんでした"}</p>
+          ) : (
+            <ol className="board-rows">
+              {rows.map((row) => {
+                if (teamView) {
+                  const r = layout.byId.get(row.id);
+                  return (
+                    <li key={row.id}>
+                      <button type="button" onClick={() => onSelectRoom(row.id)}>
+                        <RankMedal rank={row.rank} />
+                        <EmblemIcon name={r?.emblem ?? "leaf"} size={20} />
+                        <span className="board-name">{r?.name ?? "（部屋）"}</span>
+                        <span className="board-value">
+                          <b>{row.main}</b>
+                          {row.sub && <small>{row.sub}</small>}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                }
+                const u = users.find((item) => item.Id === row.id);
+                return (
+                  <li key={row.id} className={row.id === viewer ? "self" : ""}>
+                    <button type="button" onClick={() => onSelectAnt(row.id)}>
+                      <RankMedal rank={row.rank} />
+                      <AntPortrait role={org.Roles[row.id] ?? "member"} size={24} />
+                      <span className="board-name">
+                        {u?.Name ?? "（不明）"}
+                        {row.id === viewer && <em> あなた</em>}
+                      </span>
+                      <span className="board-value">
+                        <b>{row.main}</b>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+              {!rows.length && <li className="muted">{teamView ? "まだ部屋がありません" : "まだ誰もいません"}</li>}
+            </ol>
+          )}
+          <p className="board-foot">
+            {teamView
+              ? "成果量と教育時間は一人あたりで比べます。"
+              : people && people.hidden
+                ? `ほか ${people.hidden}人は非公開です（ランキングと同じ決まり: 上位半分と本人だけ）。`
+                : metricHelp[metric] + "。"}
+          </p>
+        </>
       )}
     </aside>
   );

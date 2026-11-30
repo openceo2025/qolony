@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .models import (
     AppState,
+    ColonyPlacement,
     ColonyPolicy,
     ColonyTeam,
     ColonyTeamMember,
@@ -1682,6 +1683,24 @@ class TmsRepository:
             policy = session.get(ColonyPolicy, policy_id)
             if policy is not None:
                 session.delete(policy)
+
+    def list_colony_placements(self) -> list[ColonyPlacement]:
+        with self._session() as session:
+            return session.scalars(select(ColonyPlacement)).all()
+
+    def save_colony_placements(self, items: list[dict[str, Any]], *, user_id: str) -> None:
+        """置き場所をまとめて上書きする。エリアの移動で中のお菓子も一緒に動くので、1回の書き込みで揃える。"""
+        with self._session() as session:
+            for item in items:
+                row = session.get(ColonyPlacement, item["TaskId"])
+                if row is None:
+                    row = ColonyPlacement(TaskId=item["TaskId"])
+                    session.add(row)
+                row.X = float(item["X"])
+                row.Y = float(item["Y"])
+                row.W = None if item.get("W") is None else float(item["W"])
+                row.H = None if item.get("H") is None else float(item["H"])
+                row.UpdatedByUserId = user_id
 
     def set_task_colony_size(self, task_id: str, size: int | None) -> None:
         with self._session() as session:

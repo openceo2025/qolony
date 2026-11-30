@@ -1,8 +1,12 @@
 ﻿import type {
   BulkTaskAssigneeResponse,
   BulkTaskFieldsResponse,
+  ColonyAchievements,
   ColonyContributions,
+  ColonyFrame,
+  ColonyKeep,
   ColonyOrg,
+  ColonySpot,
   InfeasibilityResponse,
   IquavisAuthoritativeImportApplyResponse,
   IquavisAuthoritativeImportPreviewResponse,
@@ -24,6 +28,7 @@
   TaskProgressDashboard,
   TodaySummary,
 } from "../types";
+import type { PeopleResponse as BoardPeople, WorkResponse as BoardWork } from "../board/model";
 
 export class ApiError extends Error {
   status: number;
@@ -83,6 +88,12 @@ export const api = {
     request<ColonyContributions>(
       `/api/colony/contributions?user_id=${encodeURIComponent(userId)}&year_month=${encodeURIComponent(yearMonth)}`,
     ),
+  boardWork: (userId: string) => request<BoardWork>(`/api/board/work?user_id=${encodeURIComponent(userId)}`),
+  boardPeople: (userId: string) => request<BoardPeople>(`/api/board/people?user_id=${encodeURIComponent(userId)}`),
+  colonyAchievements: (userId: string, yearMonth: string, periodMonths: number) =>
+    request<ColonyAchievements>(
+      `/api/colony/achievements?user_id=${encodeURIComponent(userId)}&year_month=${encodeURIComponent(yearMonth)}&period_months=${periodMonths}`,
+    ),
   colonySetRole: (userId: string, targetUserId: string, role: string) =>
     request<{ status: string }>("/api/colony/roles", {
       method: "POST",
@@ -137,15 +148,34 @@ export const api = {
     size: number;
     assigned_manhour: number;
     end_date: string;
+    x?: number;
+    y?: number;
+    keep?: ColonyKeep;
   }) =>
     request<{ status: string; task_id: string; warnings: string[] }>("/api/colony/sweets", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  colonyCreateArea: (userId: string, name: string, endDate: string) =>
+  colonyCreateArea: (
+    userId: string,
+    name: string,
+    endDate: string,
+    frame?: { x: number; y: number; w: number; h: number },
+    keep?: ColonyKeep,
+  ) =>
     request<{ status: string; task_id: string; warnings: string[] }>("/api/colony/areas", {
       method: "POST",
-      body: JSON.stringify({ user_id: userId, name, end_date: endDate }),
+      body: JSON.stringify({ user_id: userId, name, end_date: endDate, ...frame, keep }),
+    }),
+  colonyArrange: (payload: {
+    user_id: string;
+    areas: ColonyFrame[];
+    sweets: ColonySpot[];
+    keep?: ColonyKeep;
+  }) =>
+    request<{ status: string }>("/api/colony/layout", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   colonyAssign: (userId: string, taskId: string, assigneeUserId: string, expectedRevision?: string) =>
     request<TaskMutationResult>(`/api/colony/tasks/${encodeURIComponent(taskId)}/assign`, {
@@ -275,6 +305,11 @@ export const api = {
         ordered_task_ids: orderedTaskIds,
         expected_order_revision: expectedOrderRevision,
       }),
+    }),
+  renameTask: (taskId: string, userId: string, name: string, expectedRevision?: string) =>
+    request<TaskMutationResult>(`/api/tasks/${taskId}/name`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, name, expected_revision: expectedRevision }),
     }),
   setMemo: (taskId: string, userId: string, memo: string, expectedRevision?: string) =>
     request<TaskMutationResult>(`/api/tasks/${taskId}/memo`, {

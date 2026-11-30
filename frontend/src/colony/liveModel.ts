@@ -1,5 +1,15 @@
-import type { ActiveTimer, MemberView, Task, User } from "../types";
-import type { ColonyMember, CrewAnt, Food, Mark, Point, World } from "./model";
+import type { ActiveTimer, ColonyPlacement, MemberView, Task, User } from "../types";
+import type { AreaFrame, AreaSweet, Box as GroundBox, ColonyMember, CrewAnt, Food, Mark, Point, World } from "./model";
+// groundEdit.ts の EDGE_GAP / clampInto と同じ。node のテストで実行時 import を避けるため複製している。
+const EDGE_GAP = 46;
+function clampInto(box: GroundBox, p: Point, gap = EDGE_GAP): Point {
+  const gx = Math.min(gap, box.w / 2),
+    gy = Math.min(gap, box.h / 2);
+  return {
+    x: Math.max(box.x + gx, Math.min(box.x + box.w - gx, p.x)),
+    y: Math.max(box.y + gy, Math.min(box.y + box.h - gy, p.y)),
+  };
+}
 // model.ts の nest と同じ位置。node のテストで実行時 import を避けるため複製している。
 const nest = { x: 0, y: 18 };
 
@@ -17,17 +27,172 @@ function clean(name: string) {
   return (name ?? "").replace(/_x000D_|\r?\n/gi, " ");
 }
 
-/** お菓子の当たり判定と吹き出しの基準になる半径。描画（sweetArt.ts）の大きさに合わせる。 */
-export function sweetSize(plan: SweetPlan) {
-  const groups = plan.bits.groups.length;
-  if (plan.kind === "crumb") return 22;
-  if (plan.kind === "chocolate") return 34 + Math.min(10, groups) * 6;
-  if (plan.kind === "bonbon") return 44;
-  return 18 + Math.min(10, groups) * 2.5;
+// ---- 予定の進み具合（巣の外の円グラフ） ----
+
+/** 予定を数える暦。today と休日は YYYY-MM-DD。土日はいつも休み。 */
+export interface Schedule {
+  today: string;
+  holidays: string[];
 }
 
-function toFood(plan: SweetPlan, point: Point, byId: Map<string, Task>): Food {
+/** 実際の進み具合と、今日の終わりまでに進んでいるはずの進み具合（どちらも 0〜100）。 */
+export interface Pace {
+  actual: number;
+  planned: number;
+}
+
+const DAY = 86400000;
+function dayNumber(iso: string) {
+  const [y, m, d] = String(iso ?? "").slice(0, 10).split("-").map(Number);
+  const value = Date.UTC(y, (m || 1) - 1, d || 1);
+  return Number.isFinite(value) ? Math.floor(value / DAY) : NaN;
+}
+/** 1970-01-01 は木曜。日=0 … 土=6。 */
+const dayOfWeek = (n: number) => (((n + 4) % 7) + 7) % 7;
+const isWeekday = (n: number) => dayOfWeek(n) !== 0 && dayOfWeek(n) !== 6;
+
+/** 稼働日の暦。休日は平日に当たるものだけを持ち、二重に引かない。 */
+function workCalendar(holidays: string[]) {
+  const off = [...new Set(holidays.map(dayNumber))].filter((n) => Number.isFinite(n) && isWeekday(n)).sort((a, b) => a - b);
+  const firstAtOrAfter = (n: number) => {
+    let lo = 0,
+      hi = off.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (off[mid] < n) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  /** a〜b（両端を含む）の稼働日の数。 */
+  return (a: number, b: number) => {
+    if (b < a) return 0;
+    const days = b - a + 1;
+    const weeks = Math.floor(days / 7);
+    let count = weeks * 5;
+    for (let i = 0; i < days % 7; i++) if (isWeekday(a + weeks * 7 + i)) count++;
+    return count - (firstAtOrAfter(b + 1) - firstAtOrAfter(a));
+  };
+}
+
+/** 稼働日の数（start〜end、両端を含む）。テストと説明のために公開する。 */
+export function workdaysBetween(start: string, end: string, holidays: string[] = []) {
+  return workCalendar(holidays)(dayNumber(start), dayNumber(end));
+}
+
+/**
+ * タスクごとの「今日の終わりまでに進んでいるはずの進み具合」（0〜100）。
+ *
+ * 末端は着手日〜期日の稼働日のうち、今日までに過ぎた割合。今日は終わったものとして数える
+ * （今日が期日の仕事は 100%、今日から始める5日の仕事は 20%）。
+ * 親は実際の進み具合（サーバーの進捗率）と同じまとめ方: 中止でない子の見積で重み付けする。
+ * 同じ物差しで比べないと、予定と実際の差が見積の配分の違いで出てしまう。
+ */
+export function plannedProgressMap(tasks: Task[], schedule: Schedule) {
+  const today = dayNumber(schedule.today);
+  const workdays = workCalendar(schedule.holidays);
+  const children = new Map<string, Task[]>();
+  for (const task of tasks)
+    if (task.ParentTaskId) children.set(task.ParentTaskId, [...(children.get(task.ParentTaskId) ?? []), task]);
+  const leafPlanned = (task: Task) => {
+    const start = dayNumber(task.StartDate);
+    const end = Math.max(start, dayNumber(task.EndDate));
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(today)) return 0;
+    if (today < start) return 0;
+    if (today >= end) return 100;
+    const total = workdays(start, end);
+    // 土日だけの仕事など稼働日が無いときは、暦の日数で割る。
+    if (total <= 0) return (100 * (today - start + 1)) / (end - start + 1);
+    return (100 * workdays(start, today)) / total;
+  };
+  type Agg = { assigned: number; planned: number; aborted: boolean };
+  const memo = new Map<string, Agg>();
+  const walk = (task: Task, guard = 0): Agg => {
+    const known = memo.get(task.Id);
+    if (known) return known;
+    const kids = guard > 64 ? [] : children.get(task.Id) ?? [];
+    let result: Agg;
+    if (!kids.length) {
+      const aborted = task.Status === "Abort";
+      result = { assigned: aborted ? 0 : Math.max(0, task.AssignedManHour || 0), planned: leafPlanned(task), aborted };
+    } else {
+      const aggs = kids.map((kid) => walk(kid, guard + 1));
+      const weighted = aggs.filter((a) => !a.aborted && a.assigned > 0);
+      const aborted = aggs.every((a) => a.aborted);
+      if (weighted.length) {
+        const assigned = weighted.reduce((s, a) => s + a.assigned, 0);
+        result = { assigned, planned: weighted.reduce((s, a) => s + a.assigned * a.planned, 0) / assigned, aborted };
+      } else if (aborted) result = { assigned: 0, planned: 0, aborted };
+      else result = { assigned: Math.max(0, task.AssignedManHour || 0), planned: leafPlanned(task), aborted };
+    }
+    memo.set(task.Id, result);
+    return result;
+  };
+  const planned = new Map<string, number>();
+  for (const task of tasks) planned.set(task.Id, Math.max(0, Math.min(100, walk(task).planned)));
+  return planned;
+}
+
+/** 円グラフの扇の大きさ（0〜100）。予定どおり進んだ分・予定より先に進んだ分・足りない分・まだ先の分。 */
+export function paceParts({ actual, planned }: Pace) {
+  const a = Math.max(0, Math.min(100, actual)),
+    p = Math.max(0, Math.min(100, planned));
+  return { done: Math.min(a, p), ahead: Math.max(0, a - p), behind: Math.max(0, p - a), rest: 100 - Math.max(a, p) };
+}
+
+/** 予定との差を一言で。1% 未満は「予定どおり」とする（端数で先行・遅れと言わない）。 */
+export function paceText(pace: Pace) {
+  const gap = paceGap(pace);
+  return gap === "予定どおり" ? gap : "予定より " + gap;
+}
+
+/** 予定との差だけ（「7% 不足」「32% 先」）。狭い札に使う。 */
+export function paceGap(pace: Pace) {
+  const diff = Math.round(pace.actual) - Math.round(pace.planned);
+  if (diff === 0) return "予定どおり";
+  return diff > 0 ? `${diff}% 先` : `${-diff}% 不足`;
+}
+
+/**
+ * お菓子の当たり判定と吹き出しの基準になる半径。描画（sweetArt.ts）の大きさに合わせる。
+ * 種類ごとにいつも同じ。割っても欠けても外形は変えない（2026-11-28: 割る前のお菓子が小さすぎた）。
+ */
+export function sweetSize(plan: Pick<SweetPlan, "kind">) {
+  if (plan.kind === "crumb") return 22;
+  if (plan.kind === "chocolate") return 84;
+  if (plan.kind === "bonbon") return 52;
+  return 30;
+}
+
+/** 板チョコ1枚の大きさ（傾ける前）。割っても欠けても外形は変えない。 */
+export const BAR = { w: 152, h: 102 };
+
+/**
+ * 板チョコの升をかけら（末端）へ割り当てる。升は縦に並べてから次の列へ数え、
+ * 前のかけらから順に同じくらいの数ずつ受け持つ。かけらが 12 を超えたら升を細かくする（外形は同じ）。
+ */
+export function chocolateSquares(groups: BitState[][]) {
+  const found = groups.flatMap((group, g) => group.map((state) => ({ group: g, state })));
+  const cells = found.length ? found : [{ group: 0, state: "open" as BitState }];
+  const n = cells.length;
+  let cols = 4,
+    rows = 3;
+  while (cols * rows < n) {
+    if (cols / rows <= 4 / 3) cols++;
+    else rows++;
+  }
+  const total = cols * rows;
+  const owner: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const count = Math.floor(total / n) + (i < total % n ? 1 : 0);
+    for (let k = 0; k < count; k++) owner.push(i);
+  }
+  return { cells, cols, rows, owner };
+}
+
+function toFood(plan: SweetPlan, point: Point, byId: Map<string, Task>, planned?: Map<string, number>): Food {
   const root = plan.root;
+  const plannedRate = planned?.get(root.Id);
   const leaves = plan.leafIds.map((id) => byId.get(id)!).filter(Boolean);
   const estimate = leaves.reduce((s, t) => s + (t.AssignedManHour || 0), 0) / 60;
   const booked = leaves.reduce((s, t) => s + (t.ActualManHour || 0), 0) / 60;
@@ -50,6 +215,7 @@ function toFood(plan: SweetPlan, point: Point, byId: Map<string, Task>): Food {
     requirement: "",
     bits: plan.bits,
     size: sweetSize(plan),
+    pace: plannedRate === undefined ? undefined : { actual: progress(root), planned: plannedRate },
     task: {
       progress: progress(root),
       signal: root.Signal,
@@ -88,8 +254,9 @@ const overlaps = (a: Box, b: Box, gap: number) =>
  * 区画を巣のまわりへ渦巻き状に詰める。WBS 順に巣の近くから埋まるので、
  * 会社規模でも縦や横に伸びきらず、全体表示で一望できる。
  */
-export function packAroundNest(sizes: { w: number; h: number }[]): Box[] {
-  const placed: Box[] = [{ x: nest.x - 230, y: nest.y - 150, w: 460, h: 300 }];
+export function packAroundNest(sizes: { w: number; h: number }[], fixed: Box[] = []): Box[] {
+  // 利用者が置いたエリア（fixed）はよけて詰める。
+  const placed: Box[] = [{ x: nest.x - 230, y: nest.y - 150, w: 460, h: 300 }, ...fixed];
   const out: Box[] = [];
   for (const size of sizes) {
     let found: Box | null = null;
@@ -136,6 +303,39 @@ export function colonyCanEdit(task: Task, user: User | undefined) {
   return !!user?.IsActive && (task.AssigneeUserId === user.Id || user.IsTopManager);
 }
 
+export type Placements = Record<string, ColonyPlacement>;
+
+/** 置き場所の保存されたエリアの枠。お菓子の置き場所（点）は null。 */
+export function frameOf(placements: Placements, id: string): Box | null {
+  const p = placements[id];
+  return p && p.W != null && p.H != null ? { x: p.X, y: p.Y, w: p.W, h: p.H } : null;
+}
+
+/**
+ * 枠の中で、まだ置き場所の決まっていないお菓子を空いた升へ順に並べる。
+ * 置き場所の保存されたお菓子がいる升は飛ばす。升が足りなければ枠を下へ伸ばす（表示だけ）。
+ */
+function fillSlots(box: Box, columns: number, taken: Point[], count: number, seeds: string[]) {
+  const points: Point[] = [];
+  const near = (center: Point) =>
+    taken.some((p) => Math.abs(p.x - center.x) < slot.w * 0.55 && Math.abs(p.y - center.y) < slot.h * 0.55);
+  for (let cell = 0; points.length < count && cell < 100_000; cell++) {
+    const col = cell % columns,
+      row = Math.floor(cell / columns);
+    const id = seeds[points.length];
+    const center = {
+      x: box.x + 30 + col * slot.w + slot.w / 2,
+      y: box.y + 70 + row * slot.h + slot.h * 0.6,
+    };
+    if (near(center)) continue;
+    // 置き場の中で少しずらし、格子に並んだ印象を和らげる。
+    points.push({ x: center.x + (hash(id) - 0.5) * 36, y: center.y + (hash(id + "y") - 0.5) * 24 });
+  }
+  // 最後のお菓子の中心が縁に掛からない高さ。利用者が決めた枠は、本当に足りないときだけ伸ばす。
+  const bottom = points.length ? Math.max(...points.map((p) => p.y)) + 24 : box.y;
+  return { points, bottom };
+}
+
 export function buildProjectColony(
   tasks: Task[],
   users: User[],
@@ -143,18 +343,31 @@ export function buildProjectColony(
   actor: string,
   activeTimer: ActiveTimer | null,
   showClosed: boolean,
+  placements: Placements = {},
+  schedule?: Schedule,
 ) {
   const byId = new Map(tasks.map((task) => [task.Id, task]));
-  const { districts, parentIds } = planSweets(tasks, activeTimer);
+  // 予定の進み具合。暦が無いとき（古いサーバー）は出さず、今までどおり実際の進み具合だけを描く。
+  const planned = schedule ? plannedProgressMap(tasks, schedule) : undefined;
+  const framed = new Set(Object.keys(placements).filter((id) => frameOf(placements, id)));
+  const { districts, parentIds } = planSweets(tasks, activeTimer, framed);
+  // 利用者が置いたエリアは、お菓子が無くても（食べ尽くしても）枠を残す。場所として使い続けるので。
   const shown = districts
     .map((d) => ({ ...d, all: d.sweets, sweets: d.sweets.filter((s) => showClosed || !s.finished) }))
-    .filter((d) => d.sweets.length);
+    .filter((d) => d.sweets.length || framed.has(d.root.Id));
   const sizes = shown.map((d) => {
     const columns = Math.max(1, Math.ceil(Math.sqrt(d.sweets.length * 1.3)));
     const rows = Math.ceil(d.sweets.length / columns);
     return { w: columns * slot.w + 60, h: rows * slot.h + 70, columns };
   });
-  const boxes = packAroundNest(sizes);
+  const fixed = shown.flatMap((d) => frameOf(placements, d.root.Id) ?? []);
+  const loose = packAroundNest(
+    sizes.filter((_, i) => !framed.has(shown[i].root.Id)),
+    fixed,
+  );
+  let looseIndex = 0;
+  const boxes = shown.map((d) => frameOf(placements, d.root.Id) ?? loose[looseIndex++]);
+  const areas: AreaFrame[] = [];
   const marks: Mark[] = [];
   const foods: Food[] = [];
   const crew: CrewAnt[] = [];
@@ -169,8 +382,19 @@ export function buildProjectColony(
   let extentX = 625,
     extentY = 370;
   shown.forEach((district, index) => {
-    const box = boxes[index],
-      { columns } = sizes[index];
+    const placedBox = framed.has(district.root.Id);
+    let box = boxes[index];
+    const columns = placedBox ? Math.max(1, Math.floor((box.w - 60) / slot.w)) : sizes[index].columns;
+    // 置き場所の保存されたお菓子はその点に（枠の外へ出ていたら内側へ寄せて）、残りは空いた升へ。
+    const spotOf = new Map<string, Point>();
+    for (const plan of district.sweets) {
+      const p = placements[plan.root.Id];
+      if (p && p.W == null) spotOf.set(plan.root.Id, clampInto(box, { x: p.X, y: p.Y }));
+    }
+    const unplaced = district.sweets.filter((plan) => !spotOf.has(plan.root.Id));
+    const filled = fillSlots(box, columns, [...spotOf.values()], unplaced.length, unplaced.map((plan) => plan.root.Id));
+    if (filled.bottom > box.y + box.h) box = { ...box, h: filled.bottom - box.y };
+    unplaced.forEach((plan, i) => spotOf.set(plan.root.Id, filled.points[i]));
     const center = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
     extentX = Math.max(extentX, Math.abs(box.x), Math.abs(box.x + box.w));
     extentY = Math.max(extentY, Math.abs(box.y), Math.abs(box.y + box.h));
@@ -180,14 +404,32 @@ export function buildProjectColony(
     let leaves = 0,
       active = 0,
       done = 0;
-    district.sweets.forEach((plan, i) => {
-      // 置き場の中で少しずらし、格子に並んだ印象を和らげる。
+    const areaSweets: AreaSweet[] = [];
+    let contents: Box | null = null;
+    // 表示していない（食べ終えた）お菓子も、置き場所があればエリアと一緒に動かす。
+    for (const plan of district.all) {
+      const p = placements[plan.root.Id];
+      if (plan.finished && !showClosed && p && p.W == null)
+        areaSweets.push({ id: plan.root.Id, x: p.X, y: p.Y, done: true, placed: true });
+    }
+    district.sweets.forEach((plan) => {
       const jitter = hash(plan.root.Id);
-      const point = {
-        x: box.x + 30 + (i % columns) * slot.w + slot.w / 2 + (jitter - 0.5) * 36,
-        y: box.y + 70 + Math.floor(i / columns) * slot.h + slot.h * 0.6 + (hash(plan.root.Id + "y") - 0.5) * 24,
-      };
-      const food = toFood(plan, point, byId);
+      const point = spotOf.get(plan.root.Id)!;
+      const food = toFood(plan, point, byId, planned);
+      areaSweets.push({ id: plan.root.Id, ...point, done: plan.finished, placed: !!placements[plan.root.Id] });
+      if (!plan.finished) {
+        // 描いたお菓子が枠からはみ出さない広さ。ここより内側へはエリアを縮められない。
+        const r = Math.max(EDGE_GAP, (food.size ?? 30) + 8);
+        const own = { x: point.x - r, y: point.y - r, w: r * 2, h: r * 2 };
+        contents = contents
+          ? {
+              x: Math.min(contents.x, own.x),
+              y: Math.min(contents.y, own.y),
+              w: Math.max(contents.x + contents.w, own.x + own.w) - Math.min(contents.x, own.x),
+              h: Math.max(contents.y + contents.h, own.y + own.h) - Math.min(contents.y, own.y),
+            }
+          : own;
+      }
       foods.push(food);
       for (const id of [plan.root.Id, ...plan.leafIds]) foodOf.set(id, plan.root.Id);
       for (const id of [plan.root.Id, ...plan.leafIds]) positions.set(id, point);
@@ -231,8 +473,15 @@ export function buildProjectColony(
         { x: box.x, y: box.y + box.h },
         { x: box.x - 16, y: center.y },
       ],
-      summary: { percent: Math.round(progress(root)), count: leaves, active, completed: done },
+      summary: {
+        percent: Math.round(progress(root)),
+        planned: planned?.get(root.Id),
+        count: leaves,
+        active,
+        completed: done,
+      },
     });
+    areas.push({ id: root.Id, name: clean(root.Name), box, sweets: areaSweets, contents, placed: placedBox });
   });
   // 区画とお菓子の間にある中間の親は、子孫のお菓子の位置へ寄せる。
   const childIds = new Map<string, string[]>();
@@ -270,9 +519,85 @@ export function buildProjectColony(
     credits: {},
     accessories: {},
     delivered,
-    project: { members: liveMembers, extent: { x: extentX + 160, y: extentY + 150 }, crew },
+    project: { members: liveMembers, extent: { x: extentX + 160, y: extentY + 150 }, crew, areas },
   };
-  return { world, positions, parentIds, foodOf, kinds: sweetRules };
+  return { world, positions, parentIds, foodOf, areas, kinds: sweetRules };
+}
+
+/** api.splitTask へ渡す子1つ分。 */
+export interface SplitChild {
+  ExistingTaskId?: string;
+  ExpectedRevision?: string;
+  Name: string;
+  AssignedManHour: number;
+  ActualManHour: number;
+  EndDate: string;
+  Memo: string;
+  AssigneeUserId: string;
+}
+
+/**
+ * お菓子（またはそのかけら）を、もう1つ割る（2026-11-28 社長要望: 割ってから子に名前をつける）。
+ * - まだ割っていなければ2つに割る。見積は割る前の見積を等分し、実績は分割の決まり
+ *   （子の実績の合計 = 親の実績）に合わせて最初のかけらへ寄せる。
+ * - 割ってあれば、既存のかけらはそのまま（再分割は既存の子を全部含める決まり）、新しいかけらを1つ足す。
+ *   新しいかけらの見積は、既存のかけらの一番小さい見積にそろえる。
+ * 名前は仮。割ったあと吹き出しで書き換えてもらう。
+ */
+export function planSplit(parent: Task, children: Task[]): SplitChild[] {
+  const fresh = (index: number, minutes: number, actual: number): SplitChild => ({
+    Name: `かけら${index + 1}`,
+    AssignedManHour: minutes,
+    ActualManHour: actual,
+    EndDate: parent.EndDate,
+    Memo: "",
+    AssigneeUserId: parent.AssigneeUserId ?? "",
+  });
+  if (!children.length) {
+    const total = Math.max(0, Math.round(parent.AssignedManHour || 0));
+    const half = Math.floor(total / 2);
+    return [fresh(0, total - half, Math.max(0, Math.round(parent.ActualManHour || 0))), fresh(1, half, 0)];
+  }
+  const kept = [...children].sort(compareWbs).map((child) => ({
+    ExistingTaskId: child.Id,
+    ExpectedRevision: child.Revision,
+    Name: child.Name,
+    AssignedManHour: child.AssignedManHour,
+    ActualManHour: child.ActualManHour,
+    EndDate: child.EndDate,
+    Memo: child.Memo ?? "",
+    AssigneeUserId: child.AssigneeUserId ?? "",
+  }));
+  const sizes = children.map((child) => child.AssignedManHour).filter((m) => m > 0);
+  return [...kept, fresh(children.length, sizes.length ? Math.min(...sizes) : 60, 0)];
+}
+
+/** そのかけらを、さらに割れるか。depth = お菓子のいちばん上を 0 とした深さ。種類ごとの階層までしか割らない。 */
+export function canSplitAt(kind: SweetKind, depth: number) {
+  return depth < sweetRules[kind].levels;
+}
+
+/** 落としたばかりで、名前を入れる前のお菓子。保存したときと同じ姿で、落とした場所に描く。 */
+export function draftFood(id: string, size: number, point: Point, name: string): Food {
+  const fake = {
+    Id: id,
+    Name: name || "（名前を入れてください）",
+    ParentTaskId: null,
+    Status: "NotStart",
+    ProgressRate: 0,
+    AssignedManHour: 0,
+    ActualManHour: 0,
+    EndDate: "",
+    CreateDate: "",
+    WbsSortOrder: null,
+    Signal: "Blue",
+    AssigneeUserId: null,
+    Memo: "",
+    ColonySize: size,
+    IQuavisSyncExcluded: false,
+  } as unknown as Task;
+  const plan = planSweets([fake]).districts[0].sweets[0];
+  return { ...toFood(plan, point, new Map([[id, fake]])), draft: true };
 }
 
 // タスクツリーを「お菓子」にまとめる純粋関数（2026-11-22 決定のルール）。
@@ -358,7 +683,8 @@ export function squash(states: BitState[], cap: number): BitState[] {
   });
 }
 
-export function planSweets(tasks: Task[], timer?: ActiveTimer | null) {
+/** framed = 利用者が枠を置いたエリア。子が無くても、それ自体をお菓子にしない（空のエリア）。 */
+export function planSweets(tasks: Task[], timer?: ActiveTimer | null, framed: Set<string> = new Set()) {
   const visible = tasks.filter((task) => !task.IQuavisSyncExcluded);
   const byId = new Map(visible.map((task) => [task.Id, task]));
   const children = new Map<string | null, Task[]>();
@@ -422,6 +748,7 @@ export function planSweets(tasks: Task[], timer?: ActiveTimer | null) {
   // 一番上のタスクごとに区画（エリア）を作る。エリアの下の仕事を1つずつお菓子にし、
   // 深さ3を超える仕事はたどって、深さ3以内に収まる部分木をお菓子にする。
   // 子のない一番上のタスクは、それ自体を1つのお菓子として区画に置く。
+  // ただし巣の外で枠を置いたエリアは、まだお菓子が無いだけなので空のエリアにする（2026-11-28）。
   const districts: DistrictPlan[] = [];
   for (const top of children.get(null) ?? []) {
     const sweets: SweetPlan[] = [];
@@ -430,7 +757,7 @@ export function planSweets(tasks: Task[], timer?: ActiveTimer | null) {
       else for (const child of kids(task.Id)) visit(child, guard + 1);
     };
     if (kids(top.Id).length) for (const child of kids(top.Id)) visit(child, 1);
-    else sweets.push(plan(top));
+    else if (!framed.has(top.Id)) sweets.push(plan(top));
     districts.push({ root: top, sweets });
   }
   return { districts, parentIds };
