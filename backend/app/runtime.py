@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import logging
 import os
 
+from sqlalchemy.engine import Engine
+
+from app.db_files import read_choice
 from app.iquavis.sync import IQuavisSyncService
 from app.tms_core.config import Settings, load_settings
 from app.tms_core.db.repository import TmsRepository
@@ -26,6 +29,14 @@ class Runtime:
     iquavis_sync: IQuavisSyncService
     colony: ColonyService
     board: BoardService
+    # いま使っている DB と、運用 DB（設定や QOLONY_DB_PATH で決めたもの）
+    db_path: Path
+    primary_db_path: Path
+    engine: Engine
+
+    @property
+    def is_primary_db(self) -> bool:
+        return self.db_path.resolve() == self.primary_db_path.resolve()
 
 
 def settings_path(root_dir: Path) -> Path:
@@ -43,15 +54,36 @@ def settings_path(root_dir: Path) -> Path:
     return root_dir / "config" / "settings.yaml"
 
 
-def build_runtime(root_dir: Path) -> Runtime:
-    logger.info("runtime init: load settings")
-    settings = load_settings(path=settings_path(root_dir), config_dir=root_dir / "config")
-
+def primary_db_path(root_dir: Path, settings: Settings) -> Path:
     configured_db_path = Path(settings.app.db_path)
     if configured_db_path.is_absolute():
-        db_path = configured_db_path
-    else:
-        db_path = (root_dir / configured_db_path).resolve()
+        return configured_db_path
+    return (root_dir / configured_db_path).resolve()
+
+
+def build_runtime(root_dir: Path, db_path: Path | None = None) -> Runtime:
+    """db_path を渡さなければ、前に画面で選んだ DB（無ければ運用 DB）で作る。"""
+    logger.info("runtime init: load settings")
+    settings = load_settings(path=settings_path(root_dir), config_dir=root_dir / "config")
+    primary = primary_db_path(root_dir, settings)
+    if db_path is None:
+        db_path = read_choice(primary.parent) or primary
+    is_primary = db_path.resolve() == primary.resolve()
+    if not is_primary:
+        # 試しの DB では iQUAVIS と一切つながない（Excel への書き込み・サーバー保存・メンバー連携・夜間同期）。
+        # 起動のたびにデモのタスクが入らないよう、空の DB の種まきもしない。
+        logger.info("runtime init: not the primary DB, iQUAVIS sync and server save are off")
+        settings = replace(
+            settings,
+            iquavis=replace(
+                settings.iquavis,
+                enabled=False,
+                editor_workbook_path=None,
+                link_targets_workbook_path=None,
+                excel_server_save_enabled=False,
+            ),
+            app=replace(settings.app, db_path=db_path, seed_initial_tasks_on_empty_db=False, seed_demo_data_on_empty_db=False),
+        )
 
     logger.info("runtime init: run migrations (%s)", db_path)
     run_migrations(db_path=db_path, project_root=root_dir)
@@ -66,11 +98,12 @@ def build_runtime(root_dir: Path) -> Runtime:
 
     logger.info("runtime init: create service")
     service = TmsService(settings=settings, repository=repository)
-    try:
-        import_result = service.import_member_link_targets()
-        logger.info("runtime init: imported member link targets: %s", import_result)
-    except Exception as exc:
-        logger.info("runtime init: member link target import skipped: %s", exc)
+    if is_primary:
+        try:
+            import_result = service.import_member_link_targets()
+            logger.info("runtime init: imported member link targets: %s", import_result)
+        except Exception as exc:
+            logger.info("runtime init: member link target import skipped: %s", exc)
     logger.info("runtime init: recompute task progress")
     service.recompute_all_task_progress()
     logger.info("runtime init: create iquavis sync service")
@@ -87,4 +120,7 @@ def build_runtime(root_dir: Path) -> Runtime:
         iquavis_sync=iquavis_sync,
         colony=ColonyService(repository=repository, tms=service),
         board=BoardService(repository=repository, tms=service),
+        db_path=db_path,
+        primary_db_path=primary,
+        engine=engine,
     )

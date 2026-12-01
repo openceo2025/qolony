@@ -234,6 +234,7 @@ function renderShell() {
         </select>
       </label>
       <span class="grow"></span>
+      ${database && !database.primary ? `<span class="trial-db" title="運用DB（${esc(database.primary_name)}）ではありません">DB: ${esc(database.name.replace(/\.db$/i, ""))}</span>` : ""}
       ${c.tree.noEstimates ? `<span class="muted" title="見積が入ると、見積で重み付けした進み具合（WBS と同じ数字）になります">見積が無いので、進み具合は仕事の件数で数えています</span>` : ""}
       <span class="muted" id="asof"></span>
       <button class="link-btn" type="button" data-reload>更新</button>
@@ -645,6 +646,7 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
 // ---------- 入口（誰が見るか） ----------
 
 let users: User[] = [];
+let database: { name: string; primary: boolean; primary_name: string } | null = null;
 let firstLoad = true;
 let lastUserId = "";
 
@@ -714,6 +716,7 @@ async function start() {
   try {
     const meta = await api.meta();
     users = meta.users.filter((u) => u.IsActive);
+    database = meta.database ?? null;
   } catch (error) {
     root.innerHTML = `<div class="loading">サーバーにつながりません: ${esc(error instanceof Error ? error.message : String(error))}</div>`;
     return;

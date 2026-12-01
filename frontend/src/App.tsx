@@ -77,6 +77,8 @@ import type {
   User,
 } from "./types";
 
+import { DatabasePanel, reloadForDatabase } from "./components/DatabasePanel";
+
 const STORAGE_SELECTED_USER_ID_KEY = "qolony.selected_user_id";
 const ColonyView = lazy(() => import("./views/ColonyView").then(module => ({ default: module.ColonyView })));
 // 連打中の再取得をまとめる待ち時間。押し心地を落とさない範囲で短く保つ。
@@ -171,6 +173,15 @@ export default function App(): JSX.Element {
   });
 
   const metaQuery = useQuery({ queryKey: qk.meta, queryFn: api.meta });
+  const [databasePanelOpen, setDatabasePanelOpen] = useState(false);
+  // 別の PC で使う DB が切り替わったら、この画面も読み直す（利用者やタスクの ID が DB ごとに違うため）。
+  const seenDatabase = useRef<string | null>(null);
+  useEffect(() => {
+    const name = healthQuery.data?.database;
+    if (!name) return;
+    if (seenDatabase.current === null) seenDatabase.current = name;
+    else if (name !== seenDatabase.current) reloadForDatabase();
+  }, [healthQuery.data?.database]);
   const syncStatusQuery = useQuery({
     queryKey: qk.syncStatus,
     queryFn: api.syncStatus,
@@ -2078,6 +2089,21 @@ export default function App(): JSX.Element {
           <header className="header">
             <div className="brand">QOLONY</div>
             <div className="header-user">
+              {metaQuery.data?.database ? (
+                <button
+                  type="button"
+                  className={"header-db" + (metaQuery.data.database.primary ? "" : " trial")}
+                  title={
+                    metaQuery.data.database.primary
+                      ? "運用DB。押すと別の DB を選んだり作ったりできます"
+                      : `運用DB（${metaQuery.data.database.primary_name}）ではありません。iQUAVIS との同期とサーバー保存は止まっています`
+                  }
+                  onClick={() => setDatabasePanelOpen(true)}
+                >
+                  DB: {metaQuery.data.database.name.replace(/\.db$/i, "")}
+                  {metaQuery.data.database.primary ? "" : "（同期なし）"}
+                </button>
+              ) : null}
               {metaQuery.data?.iquavis?.available !== false ? (
                 <button
                   type="button"
@@ -2110,6 +2136,7 @@ export default function App(): JSX.Element {
             </div>
           </header>
 
+          {databasePanelOpen && <DatabasePanel onClose={() => setDatabasePanelOpen(false)} />}
           <nav className="tab-row">
             {tabs.map((tab) => (
               <button

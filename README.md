@@ -117,6 +117,16 @@ president sees everyone's.
 
 A room's leader is a manager or a chief. Permissions are checked on the server.
 
+The president can add new members and bring back removed ones with the "Members" tool inside the nest.
+"Remove from the nest" on an ant's card only hides the person; their tasks and records stay.
+
+## Choosing or creating a database
+
+Click "DB: …" in the header to pick another `.db` in the same folder as the main database, or to create a new
+one. A new database starts with only the members and the project. The chosen database is used again after a
+restart. Databases other than the main one never sync with iQUAVIS or run the server save (the header says so).
+If the Top Manager has a password, switching asks for it.
+
 ## Management board (`/board`)
 
 A separate entry for managers: hand out `http://<server>:8000/board`. It fits on one PC screen

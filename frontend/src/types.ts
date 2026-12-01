@@ -58,6 +58,8 @@ export interface MetaResponse {
   split_templates: SplitTemplate[];
   /** 休日（YYYY-MM-DD）。土日は含まない。古いサーバーは返さない。 */
   holidays?: string[];
+  /** 使っている DB。primary = 運用 DB（それ以外では iQUAVIS との同期を止めている） */
+  database?: { name: string; primary: boolean; primary_name: string } | null;
   has_matplotlib: boolean;
   ui: UiLocale;
   /** 任意の iQUAVIS 連携が設定されているか。古いサーバーは返さないので未定義は「使う」として扱う。 */
@@ -645,7 +647,19 @@ export interface ColonyOrg {
     AssignOthers: boolean;
     EditAllTeams: boolean;
     EditableTeamIds: string[];
+    /** メンバーを足す・外す・戻す（社長だけ） */
+    ManageMembers?: boolean;
   };
+  /** 外したメンバー（記録は残っている）。社長にだけ返る。 */
+  Removed?: { Id: string; Name: string }[];
+}
+
+export interface DatabaseList {
+  Folder: string;
+  Current: string;
+  Primary: string;
+  PasswordRequired: boolean;
+  Items: { Name: string; SizeBytes: number; UpdatedAt: string; IsCurrent: boolean; IsPrimary: boolean }[];
 }
 
 export interface ColonyMonthValue {

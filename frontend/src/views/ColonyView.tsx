@@ -25,7 +25,7 @@ import type {
   Task,
   User,
 } from "../types";
-import { AntCard, NestBoard, RoomCard, StoreCard, lastOf } from "./ColonyNestCards";
+import { AntCard, MembersCard, NestBoard, RoomCard, StoreCard, lastOf } from "./ColonyNestCards";
 import { GroundBubble, SweetCard, type SceneApi } from "./ColonySweetCard";
 import "../colony/style.css";
 import "../colony/nest.css";
@@ -102,7 +102,7 @@ function SweetIcon({ kind, size = 46 }: { kind: Kind; size?: number }) {
   return <canvas ref={ref} style={{ width: size, height: size }} aria-hidden="true" />;
 }
 
-type NestPanel = { kind: "ant"; id: string } | { kind: "room"; id: string } | null;
+type NestPanel = { kind: "ant"; id: string } | { kind: "room"; id: string } | { kind: "members" } | null;
 type Overlay =
   | { kind: "chalk"; world: Point; screen: Point }
   | { kind: "erase"; policy: string; screen: Point }
@@ -1064,6 +1064,17 @@ export function ColonyView(props: Props) {
                 <span className="pile-icon" aria-hidden="true" />
                 <small>食料庫</small>
               </button>
+              {permissions?.ManageMembers && (
+                <button
+                  type="button"
+                  className={"slot tool" + (nestPanel?.kind === "members" ? " on" : "")}
+                  title="新しいメンバーを巣に入れる・外したメンバーを戻す"
+                  onClick={() => setNestPanel(nestPanel?.kind === "members" ? null : { kind: "members" })}
+                >
+                  <span className="pick" aria-hidden="true">＋</span>
+                  <small>メンバー</small>
+                </button>
+              )}
             </div>
             {org && (
               <NestBoard
@@ -1114,6 +1125,45 @@ export function ColonyView(props: Props) {
                     `${nameOf(nestPanel.id)}を${layout.byId.get(roomId)?.name ?? "部屋"}から外しました`,
                   )
                 }
+                onRemove={
+                  permissions?.ManageMembers && nestPanel.id !== actor && !users.find((u) => u.Id === nestPanel.id)?.IsTopManager
+                    ? () => {
+                        const name = nameOf(nestPanel.id);
+                        void act(() => api.colonyRemoveMember(actor, nestPanel.id), `${name}を巣から外しました（記録は残っています）`, true).then(
+                          (ok) => {
+                            if (!ok) return;
+                            setNestPanel(null);
+                            void queryClient.invalidateQueries({ queryKey: ["meta"] });
+                          },
+                        );
+                      }
+                    : undefined
+                }
+              />
+            )}
+            {nestPanel?.kind === "members" && (
+              <MembersCard
+                roomName={
+                  focusRoom && focusRoom !== ROOT_ROOM && focusRoom !== STORAGE_ROOM && focusRoom !== NURSERY_ROOM
+                    ? layout.byId.get(focusRoom)?.name ?? null
+                    : null
+                }
+                removed={org?.Removed ?? []}
+                busy={pending}
+                onAdd={async (name) => {
+                  const room =
+                    focusRoom && focusRoom !== ROOT_ROOM && focusRoom !== STORAGE_ROOM && focusRoom !== NURSERY_ROOM ? focusRoom : null;
+                  const ok = await act(() => api.colonyAddMember(actor, name, room), `${name}を巣に入れました`, true);
+                  if (ok) void queryClient.invalidateQueries({ queryKey: ["meta"] });
+                  return ok;
+                }}
+                onRestore={(id) => {
+                  const name = org?.Removed?.find((u) => u.Id === id)?.Name ?? "";
+                  void act(() => api.colonyRestoreMember(actor, id), `${name}を戻しました`, true).then((ok) => {
+                    if (ok) void queryClient.invalidateQueries({ queryKey: ["meta"] });
+                  });
+                }}
+                onClose={() => setNestPanel(null)}
               />
             )}
             {cardBase && nestPanel?.kind === "room" && (nestPanel.id === STORAGE_ROOM || nestPanel.id === NURSERY_ROOM) && (

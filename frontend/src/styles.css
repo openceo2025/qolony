@@ -87,6 +87,163 @@ body {
   opacity: 0.62;
 }
 
+.header-db {
+  border: 1px solid #ffffff8c;
+  border-radius: 8px;
+  padding: 6px 9px;
+  color: #fff;
+  background: #ffffff1f;
+  font-weight: 700;
+  cursor: pointer;
+}
+.header-db.trial {
+  background: #f2b13a;
+  border-color: #f2b13a;
+  color: #2a1d05;
+}
+
+/* 使う DB を選ぶ・作る */
+.db-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: #0b1f1c66;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.db-panel {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  background: #fff;
+  color: #1d2a27;
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: grid;
+  gap: 10px;
+  box-shadow: 0 18px 50px #00000040;
+}
+.db-panel header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.db-panel h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.db-x {
+  border: 0;
+  background: transparent;
+  font-size: 16px;
+  cursor: pointer;
+  color: #5b6966;
+}
+.db-folder {
+  margin: 0;
+  font-size: 11px;
+  color: #7a8581;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.db-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 1px solid #dde3e1;
+  border-radius: 9px;
+}
+.db-list li.current {
+  border-color: var(--brand);
+  background: #e9f5f2;
+}
+.db-name {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+}
+.db-name b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-name em {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #19796f;
+  margin-right: 6px;
+}
+.db-name em.now {
+  color: #9a5b00;
+}
+.db-name small {
+  font-size: 11px;
+  color: #7a8581;
+}
+.db-panel button:not(.db-x) {
+  border: 1px solid var(--brand);
+  background: var(--brand);
+  color: #fff;
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.db-panel button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.db-new {
+  display: grid;
+  gap: 4px;
+}
+.db-new label,
+.db-pass {
+  font-size: 12px;
+  color: #5b6966;
+  font-weight: 700;
+}
+.db-new > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-new input,
+.db-pass input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #c9d3d0;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 14px;
+}
+.db-pass {
+  display: grid;
+  gap: 4px;
+}
+.db-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: #7a8581;
+}
+.db-error {
+  margin: 0;
+  font-size: 12px;
+  color: #c0392b;
+  font-weight: 700;
+}
+
 .header-user select {
   border-radius: 8px;
   border: 1px solid #ffffff7d;

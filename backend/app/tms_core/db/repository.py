@@ -197,6 +197,13 @@ class TmsRepository:
             user.Nickname = nickname
             user.IsActive = bool(is_active)
 
+    def set_user_active(self, user_id: str, active: bool) -> None:
+        with self._session() as session:
+            user = session.get(User, user_id)
+            if user is None:
+                raise ValueError("member not found")
+            user.IsActive = bool(active)
+
     def upsert_member_from_link_target(
         self,
         *,

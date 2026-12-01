@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from app.api.charts import HAS_MATPLOTLIB, render_progress_chart_png
 from app.api.user_facing_text import normalize_user_facing_text
 from app.api.serializers import to_jsonable
+from app.db_files import describe, list_db_files, normalize_db_name, write_choice
 from app.runtime import Runtime, build_runtime
 from app.iquavis.sync import IquavisConflictPermissionError, IquavisConflictStaleError
 from app.tms_core.domain.colony import ColonyPermissionError
@@ -187,6 +188,22 @@ def get_runtime() -> Runtime:
     return runtime
 
 
+def _switch_database(path: Path) -> Runtime:
+    """使う DB を切り替える。タスク更新と同じ排他の中で作り直し、古い DB のファイルを手放す。"""
+    global runtime
+    with _guard_task_mutation():
+        current = get_runtime()
+        fresh = build_runtime(ROOT_DIR, db_path=path)
+        runtime = fresh
+        write_choice(fresh.primary_db_path.parent, fresh.db_path)
+    try:
+        current.iquavis_sync.close()
+    finally:
+        current.engine.dispose()
+    logger.info("database switched: %s (primary=%s)", fresh.db_path, fresh.is_primary_db)
+    return fresh
+
+
 def _sanitize_sync_status_message(message: str) -> str:
     detail = normalize_user_facing_text(message)
     lowered = detail[:1024].lower()
@@ -253,6 +270,17 @@ class ColonyRoleBody(BaseModel):
     user_id: str
     target_user_id: str
     role: str
+
+
+class ColonyMemberAddBody(BaseModel):
+    user_id: str
+    name: str
+    team_id: str | None = None
+
+
+class ColonyMemberTargetBody(BaseModel):
+    user_id: str
+    target_user_id: str
 
 
 class ColonyRoomCreateBody(BaseModel):
@@ -684,7 +712,65 @@ async def _background_loop() -> None:
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    # 画面は使っている DB の名前が変わったら読み直す（別の PC で DB を切り替えたとき）。
+    return {"status": "ok", "database": get_runtime().db_path.name}
+
+
+class DatabaseBody(BaseModel):
+    name: str
+    password: str = ""
+
+
+def _check_admin_password(rt: Runtime, password: str) -> None:
+    """DB の切り替え・作成は全員に効くので、Top Manager のパスワード（設定にあれば）を確かめる。"""
+    required = rt.settings.users.passwords.get(rt.settings.users.top_manager, "").strip()
+    if required and not hmac.compare_digest(str(password).encode("utf-8"), required.encode("utf-8")):
+        raise HTTPException(status_code=403, detail="社長（Top Manager）のパスワードが違います")
+
+
+@app.get("/api/databases")
+def list_databases() -> dict[str, Any]:
+    rt = get_runtime()
+    folder = rt.primary_db_path.parent
+    items = [describe(path, current=rt.db_path, primary=rt.primary_db_path) for path in list_db_files(folder)]
+    return {
+        "Folder": str(folder),
+        "Current": rt.db_path.name,
+        "Primary": rt.primary_db_path.name,
+        "PasswordRequired": bool(rt.settings.users.passwords.get(rt.settings.users.top_manager, "").strip()),
+        "Items": items,
+    }
+
+
+@app.post("/api/databases/use")
+def use_database(body: DatabaseBody) -> dict[str, Any]:
+    rt = get_runtime()
+    _check_admin_password(rt, body.password)
+    try:
+        name = normalize_db_name(body.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    path = rt.primary_db_path.parent / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"{name} がありません")
+    fresh = _switch_database(path)
+    return {"Current": fresh.db_path.name, "IsPrimary": fresh.is_primary_db}
+
+
+@app.post("/api/databases/create")
+def create_database(body: DatabaseBody) -> dict[str, Any]:
+    """空の DB を作って切り替える。利用者は設定のメンバーで作り、タスクは入れない（最初から使える状態）。"""
+    rt = get_runtime()
+    _check_admin_password(rt, body.password)
+    try:
+        name = normalize_db_name(body.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    path = rt.primary_db_path.parent / name
+    if path.exists():
+        raise HTTPException(status_code=409, detail=f"{name} はもうあります。別の名前にしてください")
+    fresh = _switch_database(path)
+    return {"Current": fresh.db_path.name, "IsPrimary": fresh.is_primary_db}
 
 
 @app.get("/api/meta")
@@ -724,6 +810,12 @@ def get_meta() -> dict[str, Any]:
             "CreateDate": project.CreateDate.isoformat() if project.CreateDate else None,
         },
         "split_templates": to_jsonable(rt.settings.split_templates),
+        # 使っている DB。運用 DB 以外では iQUAVIS との同期を止めているので、画面に知らせる。
+        "database": (
+            {"name": rt.db_path.name, "primary": rt.is_primary_db, "primary_name": rt.primary_db_path.name}
+            if getattr(rt, "db_path", None) is not None
+            else None
+        ),
         # 巣の外の「予定ではここまで進んでいるはず」を稼働日で数えるために渡す（土日は画面側で除く）。
         "holidays": sorted(day.isoformat() for day in getattr(getattr(rt.settings, "calendar", None), "holidays", ())),
         # iQUAVIS 連携は任意。WebAPI か Excel マクロブックのどちらかが設定されているときだけ画面に出す。
@@ -1422,6 +1514,23 @@ def get_colony_achievements(
     period_months: int = Query(1),
 ) -> dict[str, Any]:
     return to_jsonable(get_runtime().colony.achievements(user_id, year_month, period_months))
+
+
+@app.post("/api/colony/members")
+def add_colony_member(body: ColonyMemberAddBody) -> dict[str, Any]:
+    return {"user_id": get_runtime().colony.add_member(body.user_id, body.name, body.team_id)}
+
+
+@app.post("/api/colony/members/remove")
+def remove_colony_member(body: ColonyMemberTargetBody) -> dict[str, Any]:
+    get_runtime().colony.remove_member(body.user_id, body.target_user_id)
+    return {"status": "ok"}
+
+
+@app.post("/api/colony/members/restore")
+def restore_colony_member(body: ColonyMemberTargetBody) -> dict[str, Any]:
+    get_runtime().colony.restore_member(body.user_id, body.target_user_id)
+    return {"status": "ok"}
 
 
 @app.post("/api/colony/roles")

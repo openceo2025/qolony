@@ -72,6 +72,11 @@ class TeamNode:
     LeaderUserId: str | None
 
 
+def can_manage_members(role: str) -> bool:
+    """会社にメンバーを足す・外す・戻すのは社長だけ（部屋への所属は課長も決められる）。"""
+    return role == "president"
+
+
 def led_subtree(actor_id: str, teams: Iterable[TeamNode]) -> set[str]:
     """actor が主の部屋と、その下の部屋すべて。"""
     team_list = list(teams)

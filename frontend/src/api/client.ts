@@ -3,6 +3,7 @@
   BulkTaskFieldsResponse,
   ColonyAchievements,
   ColonyContributions,
+  DatabaseList,
   ColonyFrame,
   ColonyKeep,
   ColonyOrg,
@@ -81,7 +82,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string }>("/api/health"),
+  health: () => request<{ status: string; database?: string }>("/api/health"),
+  databases: () => request<DatabaseList>("/api/databases"),
+  useDatabase: (name: string, password: string) =>
+    request<{ Current: string; IsPrimary: boolean }>("/api/databases/use", {
+      method: "POST",
+      body: JSON.stringify({ name, password }),
+    }),
+  createDatabase: (name: string, password: string) =>
+    request<{ Current: string; IsPrimary: boolean }>("/api/databases/create", {
+      method: "POST",
+      body: JSON.stringify({ name, password }),
+    }),
   meta: () => request<MetaResponse>("/api/meta"),
   colonyOrg: (userId: string) => request<ColonyOrg>(`/api/colony/org?user_id=${encodeURIComponent(userId)}`),
   colonyContributions: (userId: string, yearMonth: string) =>
@@ -94,6 +106,21 @@ export const api = {
     request<ColonyAchievements>(
       `/api/colony/achievements?user_id=${encodeURIComponent(userId)}&year_month=${encodeURIComponent(yearMonth)}&period_months=${periodMonths}`,
     ),
+  colonyAddMember: (userId: string, name: string, teamId?: string | null) =>
+    request<{ user_id: string }>("/api/colony/members", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, name, team_id: teamId ?? null }),
+    }),
+  colonyRemoveMember: (userId: string, targetUserId: string) =>
+    request<{ status: string }>("/api/colony/members/remove", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, target_user_id: targetUserId }),
+    }),
+  colonyRestoreMember: (userId: string, targetUserId: string) =>
+    request<{ status: string }>("/api/colony/members/restore", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, target_user_id: targetUserId }),
+    }),
   colonySetRole: (userId: string, targetUserId: string, role: string) =>
     request<{ status: string }>("/api/colony/roles", {
       method: "POST",

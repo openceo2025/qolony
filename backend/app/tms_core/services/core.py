@@ -103,6 +103,8 @@ CHILD_DEPENDENCY_MODE_ALIASES: dict[str, str] = {
 TERMINAL_TASK_STATUSES = frozenset({"Completion", "Abort"})
 MEMBER_ROLE_VALUES = {"", "承認", "審査", "チームリーダー", "設計", "トレーサー"}
 FULL_DAY_LEAVE_VALUES = {"全休", "full_day", "FullDay"}
+# 画面で外したメンバー。起動のたびのメンバー連携ファイルの取り込みで、外した人が戻らないようにする。
+MEMBERS_REMOVED_STATE_KEY = "MembersRemovedInAppV1"
 HALF_DAY_LEAVE_VALUES = {"AM半休", "PM半休", "am_half", "pm_half", "AM Half", "PM Half"}
 
 
@@ -395,6 +397,31 @@ class TmsService:
             nickname=normalized_nickname,
             is_active=bool(is_active),
         )
+        self._remember_removed_member(user_id, removed=not is_active)
+
+    def _removed_member_ids(self) -> set[str]:
+        raw = self.repository.get_state(MEMBERS_REMOVED_STATE_KEY)
+        if not raw:
+            return set()
+        try:
+            return {str(v) for v in json.loads(raw)}
+        except (ValueError, TypeError):
+            return set()
+
+    def _remember_removed_member(self, user_id: str, *, removed: bool) -> None:
+        ids = self._removed_member_ids()
+        if removed:
+            ids.add(user_id)
+        else:
+            ids.discard(user_id)
+        self.repository.set_state(MEMBERS_REMOVED_STATE_KEY, json.dumps(sorted(ids)))
+
+    def set_member_active(self, user_id: str, active: bool) -> None:
+        """メンバーを外す・戻す。外してもタスクや実績などの記録は消さず、画面に出さないだけにする。"""
+        if self.repository.get_user(user_id) is None:
+            raise UserInputError("対象メンバーが見つかりません")
+        self.repository.set_user_active(user_id, active)
+        self._remember_removed_member(user_id, removed=not active)
 
     def update_member_profile(
         self,
@@ -476,10 +503,11 @@ class TmsService:
         if not path.exists():
             raise UserInputError(f"メンバー連携ファイルが見つかりません: {path}")
         rows = read_member_rows(path)
+        removed = self._removed_member_ids()
         created = 0
         updated = 0
         for row in rows:
-            _, was_created = self.repository.upsert_member_from_link_target(
+            user_id, was_created = self.repository.upsert_member_from_link_target(
                 qolony_user_id=row.qolony_user_id,
                 nickname=row.nickname,
                 full_name=row.full_name,
@@ -489,6 +517,9 @@ class TmsService:
                 is_active=row.is_active,
                 free_time_rate_default=self.settings.app.free_time_rate_default,
             )
+            if user_id in removed:
+                # 画面で外した人は、連携ファイルで在籍になっていても戻さない
+                self.repository.set_user_active(user_id, False)
             if was_created:
                 created += 1
             else:

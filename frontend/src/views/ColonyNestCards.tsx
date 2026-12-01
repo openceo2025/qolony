@@ -157,6 +157,7 @@ export function AntCard({
   onRole,
   onLeader,
   onLeave,
+  onRemove,
   ...base
 }: CardBase & {
   userId: string;
@@ -164,7 +165,11 @@ export function AntCard({
   onRole: (role: ColonyRole) => void;
   onLeader: (roomId: string) => void;
   onLeave: (roomId: string) => void;
+  /** 巣から外す（社長だけ。記録は残る）。外せない人には渡さない。 */
+  onRemove?: () => void;
 }) {
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  useEffect(() => setConfirmRemove(false), [userId]);
   const { org, layout, users, viewer, contributions } = base;
   const user = users.find((u) => u.Id === userId);
   const role = org.Roles[userId] ?? "member";
@@ -265,6 +270,79 @@ export function AntCard({
           )}
         </div>
       )}
+      {onRemove && (
+        <div className="actions">
+          <button
+            type="button"
+            className="tool-btn danger"
+            disabled={base.busy}
+            title="タスクや実績の記録は残ります。外したメンバーは「メンバー」から戻せます"
+            onClick={() => (confirmRemove ? onRemove() : setConfirmRemove(true))}
+          >
+            {confirmRemove ? "本当に巣から外す" : "巣から外す"}
+          </button>
+        </div>
+      )}
+    </aside>
+  );
+}
+
+/** メンバーを増やす・外したメンバーを戻す（社長だけ）。 */
+export function MembersCard({
+  roomName,
+  removed,
+  busy,
+  onAdd,
+  onRestore,
+  onClose,
+}: {
+  /** 選んでいる部屋。新しいメンバーはそこにも入る。 */
+  roomName: string | null;
+  removed: { Id: string; Name: string }[];
+  busy: boolean;
+  onAdd: (name: string) => Promise<boolean>;
+  onRestore: (id: string) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  return (
+    <aside className="panel nest-card" aria-label="メンバー">
+      <div className="nest-card-head">
+        <AntPortrait role="member" size={44} />
+        <div>
+          <h2>メンバー</h2>
+          <small>新しく入れる・外した人を戻す</small>
+        </div>
+        <button type="button" className="tool-btn" aria-label="閉じる" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      <form
+        className="member-add"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (name.trim() && (await onAdd(name.trim()))) setName("");
+        }}
+      >
+        <input aria-label="新しいメンバーの名前" placeholder="名前" value={name} maxLength={64} onChange={(e) => setName(e.target.value)} />
+        <button type="submit" className="tool-btn" disabled={busy || !name.trim()}>
+          巣に入れる
+        </button>
+      </form>
+      {roomName && <p className="nest-note">「{roomName}」にも入ります。</p>}
+      <small className="nest-list-title">外したメンバー</small>
+      <ul className="nest-members">
+        {removed.map((u) => (
+          <li key={u.Id}>
+            <button type="button" disabled={busy} onClick={() => onRestore(u.Id)}>
+              <AntPortrait role="member" size={28} />
+              <span>{u.Name}</span>
+              <b>戻す</b>
+            </button>
+          </li>
+        ))}
+        {!removed.length && <li className="muted">いません</li>}
+      </ul>
     </aside>
   );
 }

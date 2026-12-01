@@ -180,6 +180,50 @@ def test_contributions_follow_ranking_publication_and_sum_teams(tmp_path) -> Non
     assert all(p.Visible for p in as_top["People"])
 
 
+def test_president_adds_removes_and_restores_members_keeping_their_records(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    room = colony.dig_room(ids["top"], parent_team_id=None, name="営業課", emblem=None)
+
+    new_id = colony.add_member(ids["top"], "  新人 さん ", team_id=room)
+    new_user = repository.get_user(new_id)
+    assert new_user.IsActive and new_user.Nickname == "新人 さん"
+    assert new_id in {m.UserId for m in repository.list_colony_team_members() if m.TeamId == room}
+    with pytest.raises(UserInputError):
+        colony.add_member(ids["top"], "新人 さん")
+    with pytest.raises(UserInputError):
+        colony.add_member(ids["top"], "   ")
+    with pytest.raises(ColonyPermissionError):
+        colony.add_member(ids["worker"], "勝手に")
+
+    # 主を外すと、その部屋は主なしになる。所属とタスクの記録は残る。
+    colony.set_role(ids["top"], ids["mentor"], "manager")
+    colony.join(ids["top"], room, ids["mentor"])
+    colony.update_room(ids["top"], room, leader_user_id=ids["mentor"])
+    task = _crumb(colony, ids["top"], _area(colony, ids["top"], "エリア", (400, 0, 400, 300)), (600, 150))
+    with repository._session() as session:
+        session.get(Task, task).AssigneeUserId = ids["mentor"]
+    colony.remove_member(ids["top"], ids["mentor"])
+    assert not repository.get_user(ids["mentor"]).IsActive
+    assert repository.get_colony_team(room).LeaderUserId is None
+    assert ids["mentor"] in {m.UserId for m in repository.list_colony_team_members() if m.TeamId == room}
+    assert repository.get_task(task).AssigneeUserId == ids["mentor"]
+    org = colony.get_org(ids["top"])
+    assert [r["Id"] for r in org["Removed"]] == [ids["mentor"]]
+    assert org["Permissions"]["ManageMembers"] is True
+    assert colony.get_org(ids["worker"])["Removed"] == []
+
+    # 外したことは覚えておく（起動時のメンバー連携の取り込みで戻さないため）
+    assert ids["mentor"] in service._removed_member_ids()
+    colony.restore_member(ids["top"], ids["mentor"])
+    assert repository.get_user(ids["mentor"]).IsActive
+    assert ids["mentor"] not in service._removed_member_ids()
+
+    with pytest.raises(UserInputError):
+        colony.remove_member(ids["top"], ids["top"])
+    with pytest.raises(ColonyPermissionError):
+        colony.remove_member(ids["worker"], ids["other"])
+
+
 def test_achievements_rank_people_inside_rooms_and_teams_per_person(tmp_path) -> None:
     colony, _, repository, ids = _colony(tmp_path)
     # 見積 / 実績。worker は速さ 200、mentor は 100、other は 100。top は完了なし。

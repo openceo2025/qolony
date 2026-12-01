@@ -27,6 +27,7 @@ from app.tms_core.domain.colony import (
     can_create_area,
     can_dig_room,
     can_edit_team_members,
+    can_manage_members,
     can_move_sweet,
     can_place_sweet,
     can_rename_team,
@@ -197,8 +198,68 @@ class ColonyService:
                 "AssignOthers": role in ("chief", "manager", "president"),
                 "EditAllTeams": role == "president",
                 "EditableTeamIds": sorted(scope),
+                "ManageMembers": can_manage_members(role),
             },
+            # 外したメンバー（記録は残っている）。戻せるのは社長だけなので、社長にだけ返す。
+            "Removed": [
+                {"Id": user.Id, "Name": display_user_name(user)}
+                for user in users
+                if not user.IsActive and can_manage_members(role)
+            ],
         }
+
+    # ---- メンバーを足す・外す（2026-12-01） ----
+
+    def add_member(self, actor_id: str, name: str, team_id: str | None = None) -> str:
+        """新しいメンバー（アリ）を巣に入れる。部屋を選んでいれば、そこにも入れる。"""
+        actor = self._actor(actor_id)
+        if not can_manage_members(self._role(actor)):
+            raise ColonyPermissionError("メンバーを増やせるのは社長です")
+        clean = " ".join(str(name or "").split())
+        if not clean:
+            raise UserInputError("名前を入れてください")
+        if len(clean) > 64:
+            raise UserInputError("名前は64文字までにしてください")
+        if any(display_user_name(u) == clean for u in self.repository.list_users(active_only=True)):
+            raise UserInputError(f"「{clean}」はもういます。別の名前にしてください")
+        user_id, _ = self.repository.upsert_member_from_link_target(
+            qolony_user_id=None,
+            nickname=clean,
+            full_name="",
+            login_id=None,
+            iquavis_user_id=None,
+            is_top_manager=False,
+            is_active=True,
+            free_time_rate_default=self.tms.settings.app.free_time_rate_default,
+        )
+        if team_id and self.repository.get_colony_team(team_id) is not None:
+            if can_edit_team_members(self._role(actor), actor.Id, team_id, self._nodes()):
+                self.repository.add_colony_team_member(team_id, user_id)
+        return user_id
+
+    def remove_member(self, actor_id: str, user_id: str) -> None:
+        """メンバーを巣から外す。タスク・実績・所属の記録は消さず、画面に出さないだけ。"""
+        actor = self._actor(actor_id)
+        if not can_manage_members(self._role(actor)):
+            raise ColonyPermissionError("メンバーを外せるのは社長です")
+        target = self.repository.get_user(user_id)
+        if target is None:
+            raise UserInputError("外す人が見つかりません")
+        if target.Id == actor.Id:
+            raise UserInputError("自分は外せません")
+        if target.IsTopManager:
+            raise UserInputError("管理者（Top Manager）は外せません")
+        self.tms.set_member_active(user_id, False)
+        # 主のいない部屋にしておく（外した人が主のままだと、その部屋を誰も受け持てない）
+        for team in self.repository.list_colony_teams():
+            if team.LeaderUserId == user_id:
+                self.repository.update_colony_team(team.Id, LeaderUserId=None)
+
+    def restore_member(self, actor_id: str, user_id: str) -> None:
+        actor = self._actor(actor_id)
+        if not can_manage_members(self._role(actor)):
+            raise ColonyPermissionError("メンバーを戻せるのは社長です")
+        self.tms.set_member_active(user_id, True)
 
     # ---- 役職 ----
 
