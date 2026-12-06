@@ -135,4 +135,14 @@ API を守る認証ではありません。インターネットへ直接公開�
 
 ## ライセンス
 
-[MIT](LICENSE)
+2026-12-06 から、QOLONY は `AGPL-3.0-only` です。[LICENSE](LICENSE) と [NOTICE.md](NOTICE.md) を見てください。
+それより前に公開した版は MIT License で公開したもので、その条件のまま使えます。
+書面での合意があれば、別の条件も可能です（[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)）。
+コントリビューションには [CLA](CLA.md) が要ります。名前は [TRADEMARKS.md](TRADEMARKS.md) の対象です。
+
+QOLONY は、いっしょに働く4つのリポジトリの1つです。
+[OpenCEO](https://github.com/openceo2025/openceo)（自分の PC で動く AI 社員の会社）、
+[Mind Atlas](https://github.com/openceo2025/mind-atlas)（共有する木の形のノートと、コーディングエージェントを動かすブリッジ）、
+QOLONY（チーム・タスク・進捗）、
+[Desktop Task Memory](https://github.com/openceo2025/desktop-task-memory)（R10 Astra。デスクトップの手順を覚えるエージェント）。
+OpenCEO はまだ QOLONY を読みません。チーム・プロジェクト・タスクの正本として使う予定です。

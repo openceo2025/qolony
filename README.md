@@ -204,4 +204,14 @@ tab, not authentication for the API. Do not expose QOLONY directly to the intern
 
 ## License
 
-[MIT](LICENSE)
+From 2026-12-06 QOLONY is licensed under `AGPL-3.0-only`; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Versions published before that date were released under the MIT License and remain available under it.
+Other terms are possible by written agreement ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
+Contributions need the [CLA](CLA.md). The name is covered by [TRADEMARKS.md](TRADEMARKS.md).
+
+QOLONY is one of four repositories that work together:
+[OpenCEO](https://github.com/openceo2025/openceo) (a company of AI employees on your PC),
+[Mind Atlas](https://github.com/openceo2025/mind-atlas) (shared tree-shaped notes and the bridge that runs coding agents),
+QOLONY (teams, tasks and progress) and
+[Desktop Task Memory](https://github.com/openceo2025/desktop-task-memory) (R10 Astra, an agent that learns desktop procedures).
+OpenCEO does not read QOLONY yet; using it as the source of teams, projects and tasks is planned.
