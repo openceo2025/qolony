@@ -22,7 +22,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath 'D:\QOLONY_UPDATE\bundle'
 
 ## 2. 入れる・更新する
 
-QOLONY を動かしている黒いウィンドウがあれば `Ctrl+C` で止めます。iQUAVIS 連携で Excel を使っている場合は、Excel もすべて閉じます。
+QOLONY を動かしている黒いウィンドウがあれば `Ctrl+C` で止めます。
 
 更新の前に、データフォルダーを丸ごと控えておきます。
 
@@ -42,9 +42,8 @@ PowerShell -ExecutionPolicy Bypass -File 'D:\QOLONY_UPDATE\bundle\update_qolony_
 - ZIP の中身が壊れていないか（`SHA256SUMS.txt`）を確かめる
 - 今のアプリを `C:\qolony.backup_日時` に残し、新しいアプリを `C:\qolony` に置く
 - **今までのアプリに入っていた設定を、データフォルダーへ移す**（データフォルダーにまだ無いときだけ）
-  - `C:\qolony\backend\config\settings.yaml` → `C:\QOLONY_DATA\settings.yaml`（メンバー・パスワード・連携設定）
-  - `C:\qolony\start_qolony.bat` の `set "QOLONY_..."` の行 → `C:\QOLONY_DATA\qolony_env.bat`（DB の場所・連携ブックの場所・同期時刻など）
-- `C:\qolony\backend\data\iquavis_link_targets.xlsx` があれば、新しいアプリへそのまま引き継ぐ
+  - `C:\qolony\backend\config\settings.yaml` → `C:\QOLONY_DATA\settings.yaml`（メンバー・パスワードなどの設定）
+  - `C:\qolony\start_qolony.bat` の `set "QOLONY_..."` の行 → `C:\QOLONY_DATA\qolony_env.bat`（DB の場所・ポートなど）
 - データベースには触れない
 
 引き継いだときは `Kept your settings` / `Kept your start options` / `Previous app` の行が出ます。
@@ -75,6 +74,4 @@ PowerShell -ExecutionPolicy Bypass -File 'D:\QOLONY_UPDATE\bundle\update_qolony_
 ```bat
 set "QOLONY_DB_PATH=C:\QOLONY_DATA\qolony.db"
 set "QOLONY_PORT=8000"
-set "QOLONY_IQUAVIS_EDITOR_PATH=C:\QOLONY_DATA\editor.xlsm"
-set "QOLONY_IQUAVIS_SYNC_TIME=02:00"
 ```

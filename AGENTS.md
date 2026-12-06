@@ -31,7 +31,6 @@ AI コーディングエージェントと開発者向けのプロジェクト�
   - Service layer: `backend/app/tms_core/services/core.py`
   - Repository/models: `backend/app/tms_core/db/`
   - Domain logic: `backend/app/tms_core/domain/`
-  - Optional iQUAVIS integration: `backend/app/iquavis/`
 - Frontend: `frontend/`
   - App/tabs/query wiring: `frontend/src/App.tsx`
   - Views: `frontend/src/views/`
@@ -76,11 +75,6 @@ AI コーディングエージェントと開発者向けのプロジェクト�
 - タスクツリーをお菓子にまとめる（`frontend/src/colony/liveModel.ts`）。角砂糖 = 1階層、包みキャンディー = 2階層、
   板チョコ = 3階層まで。割れ方は階層と個数が大まかに合う程度にとどめ、仕事の中身はズーム時の吹き出しだけで見せる。
 - 着手中 = アリが食べている、完了 = かけらが巣へ運ばれて欠ける。
-
-### 4.7 Optional iQUAVIS sync
-
-- 既定は無効（`integrations.iquavis.enabled: false`）。無効でも他の機能はすべて動くこと。
-- 同期・競合・強制取込の規則は `backend/app/iquavis/` を正とする。
 
 ## 5. Error Handling
 

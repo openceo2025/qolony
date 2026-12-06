@@ -124,7 +124,7 @@ The president can add new members and bring back removed ones with the "Members"
 
 Click "DB: …" in the header to pick another `.db` in the same folder as the main database, or to create a new
 one. A new database starts with only the members and the project. The chosen database is used again after a
-restart. Databases other than the main one never sync with iQUAVIS or run the server save (the header says so).
+restart.
 If the Top Manager has a password, switching asks for it.
 
 ## Management board (`/board`)
@@ -190,12 +190,6 @@ cd frontend && npx vite     # dev server; /api is proxied to :8000
 - Frontend: React + Vite SPA (`frontend/src/`), talks to the backend only through `/api`
 
 See [AGENTS.md](AGENTS.md) for the product rules the code follows.
-
-## Optional: iQUAVIS integration
-
-QOLONY can sync tasks two-way with the iQUAVIS PLM system through an Excel macro workbook.
-It is **off by default** (`integrations.iquavis.enabled: false`) and the rest of QOLONY works without it.
-The workbook and vendor documents are not part of this repository.
 
 ## Security notes
 
