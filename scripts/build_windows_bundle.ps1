@@ -12,6 +12,7 @@ param(
 #   backend\        application, migrations and default settings (no database)
 #   frontend\dist\  built web UI
 #   start_qolony.bat, update_qolony_app.ps1, 00_README_WINDOWS.md, SHA256SUMS.txt
+#   LICENSE, NOTICE.md, COMMERCIAL-LICENSE.md, TRADEMARKS.md
 # Site settings and the database stay in the data folder (default C:\QOLONY_DATA).
 # This file must stay ASCII only (Windows PowerShell 5.1 reads BOM-less scripts as ANSI).
 
@@ -159,6 +160,19 @@ pause
 Set-Content -LiteralPath (Join-Path $out "start_qolony.bat") -Value $startBat -Encoding ASCII
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "windows\update_qolony_app.ps1") -Destination (Join-Path $out "update_qolony_app.ps1")
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "windows\00_README_WINDOWS.md") -Destination (Join-Path $out "00_README_WINDOWS.md")
+
+# The licence travels with every copy of the program. These files sit at the root of the
+# published repository and under public\ in the working repository.
+foreach ($name in @("LICENSE", "NOTICE.md", "COMMERCIAL-LICENSE.md", "TRADEMARKS.md")) {
+  $source = Join-Path $root $name
+  if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $root "public\$name" }
+  if (-not (Test-Path -LiteralPath $source)) { throw "$name is missing. The bundle must carry the licence." }
+  Copy-Item -LiteralPath $source -Destination (Join-Path $out $name)
+}
+$ganttLicence = Join-Path $root "frontend\vendor\gantt-task-react\LICENSE"
+if (Test-Path -LiteralPath $ganttLicence) {
+  Copy-Item -LiteralPath $ganttLicence -Destination (Join-Path $out "LICENSE-gantt-task-react.txt")
+}
 
 $commit = "unknown"
 $git = Get-Command git -ErrorAction SilentlyContinue
