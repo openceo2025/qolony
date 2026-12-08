@@ -32,9 +32,22 @@ import {
   type Handle,
 } from "./groundEdit";
 import type { ColonyPolicy, ColonyRole } from "../types";
+import type { RosterAnt } from "./crewRules";
 
 /** これより引いて見ているときは、アリを点、お菓子を簡単な形で描く（会社規模で重くしないため）。 */
 const farScale = 0.42;
+/**
+ * これより寄ると、アリの頭の下に名前を出し、アリをつかめる（画面上の倍率 = base × z）。
+ * 巣の中の PERSON_ZOOM（アリの名前が出る倍率）と同じ。課長目線（100%）ではもう名前が読める。
+ */
+export const NAME_ZOOM = 0.75;
+/** アリをつかめる距離（地面の座標）。 */
+const ANT_REACH = 20;
+/** 落とせるお菓子の手がかり。ok = 落とすと担当になる、text = 離す前に出す一言（断るときは理由）。 */
+export interface AntTarget {
+  ok: boolean;
+  text: string;
+}
 const crewDoing: Record<CrewAnt["mode"], string> = {
   eat: "食べている（着手中）",
   wait: "次のかけらの前で待機",
@@ -59,18 +72,20 @@ export interface SceneState {
   emblems?: Map<string, string[]>;
   /** 社長が地面にチョークで書いた方針。見えるだけ。 */
   policies?: ColonyPolicy[];
-  /** いま何も担当していない人。巣の入口のまわりで待っている。 */
-  idle?: string[];
+  /** 在籍者全員。巣の入口のまわりに1匹ずつ立ち、つかんでお菓子へ運ぶと担当になる（2026-12-08）。 */
+  roster?: RosterAnt[];
 }
 interface Callbacks {
   pick(p: Point, food: string | null): void;
   zoom(z: number): void;
   /** 巣の入口をクリックした。 */
   enterNest?(): void;
-  /** このアリをつかんで采配できるか。 */
-  canDragAnt?(owner: string): boolean;
-  /** アリをお菓子の上へ落とした。 */
-  dropAnt?(owner: string, food: string): void;
+  /** このアリをつかめない理由。つかめるなら null。from = アリがいるお菓子（巣のまわりなら null）。 */
+  antRefusal?(owner: string, from: string | null): string | null;
+  /** つかんだアリを、どのお菓子に落とせるか。つかんだ瞬間に1回だけ求める。 */
+  antTargets?(owner: string, from: string | null): Map<string, AntTarget>;
+  /** アリを離した。to = 落としたお菓子（お菓子の外なら null = 外す）。 */
+  dropAnt?(owner: string, from: string | null, to: string | null): void;
   /** このお菓子をつかんで動かせるか。 */
   canDragSweet?(id: string): boolean;
   /** お菓子を動かした。to は新しい置き場所（エリアの内側に収めてある）。 */
@@ -89,7 +104,9 @@ interface Callbacks {
 
 type Grab =
   | { kind: "pan" }
-  | { kind: "ant"; owner: string }
+  | { kind: "ant"; owner: string; from: string | null; targets: Map<string, AntTarget> }
+  /** つかめないアリをつかもうとした。動かした瞬間に理由を1回だけ出す。 */
+  | { kind: "refused"; reason: string; told: boolean }
   | { kind: "sweet"; id: string; base: Point; from: Point; area: AreaFrame | null }
   | { kind: "stroke"; points: Point[] }
   | { kind: "rubber"; from: Point }
@@ -284,20 +301,17 @@ export function mountScene(
   /** 地面の点に合わせて動かす DOM（名前を入れる吹き出しなど）。毎フレーム画面上の位置を渡す。 */
   const trackers = new Set<(project: (p: Point) => Point, zoom: number) => void>();
   let hoverArea: { area: AreaFrame; handle: Handle | "move" } | null = null;
-  const heldAnt = () => (drag?.moved && drag.grab.kind === "ant" ? drag.grab.owner : null);
+  const heldAnt = () => (drag?.moved && drag.grab.kind === "ant" ? drag.grab : null);
   let active = true;
-  /** 直前のフレームで描いたアリ（つかむための当たり判定）。 */
-  let antSpots: { owner: string; p: Point }[] = [];
+  /** 直前のフレームで描いたアリ（つかむための当たり判定）。from = いるお菓子（巣のまわりなら null）。 */
+  let antSpots: { owner: string; p: Point; from: string | null }[] = [];
+  /** 点のいちばん近くにいるアリと、その距離（ANT_REACH で割った 0〜1）。 */
   function antAt(p: Point) {
-    if (base * z < 0.75) return null;
-    let best: string | null = null,
-      bestD = 20;
+    if (base * z < NAME_ZOOM) return null;
+    let best: { owner: string; from: string | null; d: number } | null = null;
     for (const spot of antSpots) {
-      const d = Math.hypot(p.x - spot.p.x, p.y - (spot.p.y - 12));
-      if (d < bestD) {
-        best = spot.owner;
-        bestD = d;
-      }
+      const d = Math.hypot(p.x - spot.p.x, p.y - (spot.p.y - 12)) / ANT_REACH;
+      if (d < 1 && (!best || d < best.d)) best = { owner: spot.owner, from: spot.from, d };
     }
     return best;
   }
@@ -332,14 +346,42 @@ export function mountScene(
     canvas.height = Math.round(height * dpr);
     base = Math.max(0.45, Math.min(width / 1190, height / 665));
   }
-  function hit(p: Point, now: number) {
+  /** 点のところにあるお菓子と、中心からの近さ（0 = 中心、1 = 縁）。手前に描いたものを優先する。 */
+  function hitTest(p: Point, now: number) {
     const visible = read()
       .world.foods.map((f) => ({ f, p: positionAt(f, now) }))
       .sort((a, b) => b.p.y - a.p.y);
     for (const { f, p: pos } of visible) {
       const d = f.size ?? artSize[f.kind] * (f.piece ? 0.68 : 1);
       const y = pos.y - (f.kind === "lollipop" ? 38 : f.kind === "sugar" && f.since !== null ? 22 : 12);
-      if (Math.hypot((p.x - pos.x) / (d + 9), (p.y - y) / (d * 0.75 + 10)) < 1) return f.id;
+      const r = Math.hypot((p.x - pos.x) / (d + 9), (p.y - y) / (d * 0.75 + 10));
+      if (r < 1) return { id: f.id, d: r };
+    }
+    return null;
+  }
+  const hit = (p: Point, now: number) => hitTest(p, now)?.id ?? null;
+  /**
+   * 押した点でつかむもの。アリとお菓子が重なるときは、中心に近い方をつかむ
+   * （お菓子の真ん中を押せばお菓子、縁に立つアリの上を押せばアリ）。
+   * 近い方がつかめないもので、もう一方がつかめるなら、つかめる方にする。
+   */
+  function pickGrab(p: Point): Grab | null {
+    const ant = antAt(p);
+    const food = base * z >= 0.55 ? hitTest(p, Date.now()) : null;
+    // antRefusal の null は「つかめる」。?? で既定の文を入れると全部断ってしまう。
+    const refusal = !ant ? null : cb.antRefusal ? cb.antRefusal(ant.owner, ant.from) : "このアリは動かせません";
+    const sweetOk = !!food && !!cb.canDragSweet?.(food.id);
+    let pickAnt = !!ant && (!food || ant.d < food.d);
+    if (pickAnt && refusal && sweetOk) pickAnt = false;
+    if (!pickAnt && ant && !refusal && food && !sweetOk) pickAnt = true;
+    if (pickAnt && ant) {
+      if (refusal) return { kind: "refused", reason: refusal, told: false };
+      // 落とせるお菓子（targets）は、つかんだとき（down）に求める。カーソルの形を決めるたびには求めない。
+      return { kind: "ant", owner: ant.owner, from: ant.from, targets: new Map() };
+    }
+    if (food && sweetOk) {
+      const f = read().world.foods.find((item) => item.id === food.id)!;
+      return { kind: "sweet", id: f.id, base: { x: f.x, y: f.y }, from: p, area: areaOfFood(f.id) };
     }
     return null;
   }
@@ -388,12 +430,8 @@ export function mountScene(
         grab = { kind: "area", ...at, from: w, preview: at.area.box, delta: { x: 0, y: 0 }, problem: null, clamp: null };
       else if (!at) grab = { kind: "rubber", from: w };
     } else {
-      const owner = antAt(w);
-      const food = owner ? null : base * z >= 0.55 ? hit(w, Date.now()) : null;
-      const f = food ? read().world.foods.find((item) => item.id === food) : undefined;
-      if (owner && cb.canDragAnt?.(owner)) grab = { kind: "ant", owner };
-      else if (f && cb.canDragSweet?.(f.id))
-        grab = { kind: "sweet", id: f.id, base: { x: f.x, y: f.y }, from: w, area: areaOfFood(f.id) };
+      grab = pickGrab(w) ?? grab;
+      if (grab.kind === "ant") grab.targets = cb.antTargets?.(grab.owner, grab.from) ?? new Map();
     }
     drag = { id: e.pointerId, start: p, last: p, moved: false, grab };
     canvas.setPointerCapture(e.pointerId);
@@ -412,6 +450,10 @@ export function mountScene(
         });
         goal = { ...cam };
         target = z;
+      } else if (drag.moved && grab.kind === "refused" && !grab.told) {
+        // つかめないアリをつかもうとした。その場で理由を出す（地図は動かさない）。
+        grab.told = true;
+        cb.notice?.(grab.reason);
       } else if (grab.kind === "stroke") {
         const last = grab.points[grab.points.length - 1];
         if (distance(last, pointer) > 3 / (base * z)) grab.points.push(pointer);
@@ -436,7 +478,13 @@ export function mountScene(
         grab.problem = problem;
         grab.clamp = clampReason;
       }
-      canvas.style.cursor = drag.moved ? (grab.kind === "stroke" || grab.kind === "rubber" ? "crosshair" : "grabbing") : canvas.style.cursor;
+      canvas.style.cursor = drag.moved
+        ? grab.kind === "stroke" || grab.kind === "rubber"
+          ? "crosshair"
+          : grab.kind === "refused"
+            ? "not-allowed"
+            : "grabbing"
+        : canvas.style.cursor;
       drag.last = p;
     } else {
       const tool = read().tool;
@@ -452,12 +500,12 @@ export function mountScene(
             : "not-allowed"
           : "crosshair";
       else {
-        const owner = antAt(pointer);
+        const grab = pickGrab(pointer);
         canvas.style.cursor =
-          owner && cb.canDragAnt?.(owner)
+          grab?.kind === "ant" || grab?.kind === "sweet"
             ? "grab"
-            : hover && base * z >= 0.55 && cb.canDragSweet?.(hover)
-              ? "grab"
+            : grab?.kind === "refused"
+              ? "not-allowed"
               : hover || nearNest(pointer)
                 ? "pointer"
                 : "default";
@@ -473,10 +521,13 @@ export function mountScene(
     canvas.style.cursor = read().tool ? "crosshair" : "default";
     const w = toWorld(local(e));
     if (moved && grab.kind === "ant") {
+      // お菓子の上 = 担当にする（別のお菓子から運んだなら付け替え）、お菓子の外 = 外す。元のお菓子に戻したら何もしない。
       const food = hit(w, Date.now());
-      if (food) cb.dropAnt?.(grab.owner, food);
+      if (food === grab.from || (!food && !grab.from)) return;
+      cb.dropAnt?.(grab.owner, grab.from, food);
       return;
     }
+    if (moved && grab.kind === "refused") return;
     if (moved && grab.kind === "sweet") {
       const to = { x: grab.base.x + w.x - grab.from.x, y: grab.base.y + w.y - grab.from.y };
       if (grab.area && !inside(grab.area.box, to)) {
@@ -581,11 +632,37 @@ export function mountScene(
       lastZoom = level;
       cb.zoom(level);
     }
-    const { world, selected, actor, tool, roles: colonyRoles, emblems, policies, idle } = read(),
+    const { world, selected, actor, tool, roles: colonyRoles, emblems, policies, roster } = read(),
       now = Date.now(),
       t = time * 0.001;
     // つかんで動かしている最中のエリア・お菓子は、離す前から中身ごと動いて見せる（置いた感を途切れさせない）。
     const held = drag?.moved ? drag.grab : null;
+    // つかんでいるアリと、いま下にあるお菓子（落とせるかの手がかりに使う）。
+    const antHeld = heldAnt();
+    const antOver = antHeld && pointer ? hit(pointer, now) : null;
+    const showNames = base * z >= NAME_ZOOM;
+    const memberName = (owner: string) => world.project?.members[owner]?.name ?? "";
+    /** アリの足元に名前の札。寄るほど小さく（画面では大きく）なりすぎないよう、文字の大きさを倍率の平方根で割る。 */
+    const nameTag = (owner: string, p: Point) => {
+      const text = memberName(owner);
+      if (!text) return;
+      const size = 11 / Math.sqrt(base * z);
+      c.save();
+      c.font = `bold ${size}px "Yu Gothic UI",sans-serif`;
+      // 隣のアリの札と重ならない幅（ROSTER_CELL.w より少し狭く）に収める。
+      let shown = text;
+      while (shown.length > 1 && c.measureText(shown).width > 54) shown = shown.slice(0, -2) + "…";
+      const w = c.measureText(shown).width + size * 0.8;
+      const mine = owner === actor;
+      c.fillStyle = mine ? "#2f7d6fe8" : "#fff6e2e0";
+      c.beginPath();
+      c.roundRect(p.x - w / 2, p.y + 4, w, size * 1.35, size * 0.6);
+      c.fill();
+      c.fillStyle = mine ? "#f2fff9" : "#4a2f1d";
+      c.textAlign = "center";
+      c.fillText(shown, p.x, p.y + 4 + size * 1.02);
+      c.restore();
+    };
     const movingArea = held?.kind === "area" && held.handle === "move" ? held : null;
     const carried = movingArea ? new Set(movingArea.area.sweets.map((s) => s.id)) : null;
     const sweetHeld = held?.kind === "sweet" && pointer ? held : null;
@@ -600,7 +677,7 @@ export function mountScene(
       return d ? { x: p.x + d.x, y: p.y + d.y } : p;
     };
     const ants: AntAnchor[] = [];
-    const spots: { owner: string; p: Point }[] = [];
+    const spots: { owner: string; p: Point; from: string | null }[] = [];
     const look = (owner: string): Accessory => roleAccessory[colonyRoles?.[owner] ?? "member"];
     const acc = (id: string): Accessory =>
       world.accessories[id] ?? roles.find((r) => r.id === id)?.accessory ?? "scarf";
@@ -891,6 +968,23 @@ export function mountScene(
         side = f.id.endsWith("-a") ? -1 : 1;
       c.save();
       c.translate(p.x + side * (-27 * (1 - a) + Math.sin(a * Math.PI) * 9), p.y - Math.sin(a * Math.PI) * 7);
+      const target = antHeld && f.id !== antHeld.from ? antHeld.targets.get(f.id) : undefined;
+      if (target?.ok || (target && antOver === f.id)) {
+        // アリを持っている間、落とせるお菓子を光らせる。上に来たら濃く、落とせないお菓子の上では赤くする。
+        const hot = antOver === f.id;
+        const pulse = 0.5 + 0.5 * Math.sin(t * 5);
+        c.save();
+        c.fillStyle = target.ok ? "#3fb59a" : "#c4513a";
+        c.globalAlpha = hot ? 0.34 : 0.12 + pulse * 0.1;
+        c.beginPath();
+        c.ellipse(0, 7, size + 18, size * 0.38 + 12, 0, 0, Math.PI * 2);
+        c.fill();
+        c.globalAlpha = hot ? 1 : 0.55 + pulse * 0.3;
+        c.strokeStyle = target.ok ? "#1f7d68" : "#a8392a";
+        c.lineWidth = (hot ? 3 : 2) / Math.max(0.6, base * z);
+        c.stroke();
+        c.restore();
+      }
       if (chosen || over) {
         c.save();
         c.setLineDash([5, 5]);
@@ -999,9 +1093,13 @@ export function mountScene(
           c.stroke();
           c.restore();
         }
-        if (heldAnt() === a.owner) continue;
+        if (antHeld?.owner === a.owner && antHeld.from === a.food) continue;
         ant(c, p.x, p.y, face, phase, mode, look(a.owner), 0.95);
-        spots.push({ owner: a.owner, p });
+        // 食べている・待っているアリはつまめる（外す・別のお菓子へ移す）。運んでいるアリは仕事が済んでいるのでつまめない。
+        if (a.mode !== "carry") {
+          spots.push({ owner: a.owner, p, from: a.food });
+          if (showNames) nameTag(a.owner, p);
+        }
         badges(a.owner, p);
         if (load) {
           // 運び去るかけら
@@ -1027,25 +1125,50 @@ export function mountScene(
         c.fill();
       }
     }
-    // 何も担当していないアリは、巣の入口のまわりで待つ。つかんでお菓子へ運べば采配できる。
-    if (world.project && idle?.length && !far) {
-      const list = idle.slice(0, 40);
-      list.forEach((owner, i) => {
-        if (heldAnt() === owner) return;
-        const angle = (i / list.length) * Math.PI * 2 + 0.4;
-        const ring = 92 + (i % 2) * 22;
-        const p = { x: nest.x + Math.cos(angle) * ring * 1.3, y: nest.y + Math.sin(angle) * ring * 0.55 + 10 };
+    // 在籍者全員が巣の入口のまわりに1匹ずつ立つ（2026-12-08 社長要望）。ほかのお菓子で働いている人も、
+    // ここからつかんでお菓子へ運べば担当にできる（忙しい人に追加で渡せるように）。
+    if (world.project && roster?.length) {
+      const nearDots: Point[] = [],
+        myDots: Point[] = [];
+      roster.forEach((r, i) => {
+        const p = r.point;
+        if (antHeld?.owner === r.owner && antHeld.from === null) return;
         if (!inView(p.x, p.y, 40)) return;
+        if (far) {
+          (r.owner === actor ? myDots : nearDots).push(p);
+          return;
+        }
+        if (r.owner === actor && z > 0.65) {
+          c.save();
+          c.strokeStyle = "#347e72";
+          c.lineWidth = 1.8;
+          c.beginPath();
+          c.ellipse(p.x, p.y + 2, 17, 4.6, 0, 0, Math.PI * 2);
+          c.stroke();
+          c.restore();
+        }
+        // 待っているアリも止めない。体を揺らし、ときどき足踏みする。顔は巣の入口へ向ける。
         const u = (t * 0.2 + i * 0.37) % 1;
-        ant(c, p.x, p.y, Math.cos(angle) > 0 ? -1 : 1, u < 0.15 ? t * 12 : t * 2.4 + i, u < 0.15 ? "walk" : "idle", look(owner), 0.92);
-        spots.push({ owner, p });
-        ants.push({ id: "idle-" + owner, profile: owner, p: { x: p.x, y: p.y - 22 }, doing: "担当待ち" });
-        badges(owner, p);
+        ant(c, p.x, p.y, p.x > nest.x ? -1 : 1, u < 0.15 ? t * 12 : t * 2.4 + i, u < 0.15 ? "walk" : "idle", look(r.owner), 0.92);
+        spots.push({ owner: r.owner, p, from: null });
+        ants.push({ id: "roster-" + r.owner, profile: r.owner, p: { x: p.x, y: p.y - 22 }, doing: r.doing });
+        if (showNames) nameTag(r.owner, p);
+        badges(r.owner, p);
       });
+      if (far) {
+        const s = 3.2 / (base * z);
+        c.fillStyle = "#3d1f30";
+        c.beginPath();
+        for (const p of nearDots) c.rect(p.x - s / 2, p.y - s, s, s);
+        c.fill();
+        c.fillStyle = "#1f8a7d";
+        c.beginPath();
+        for (const p of myDots) c.rect(p.x - s / 2, p.y - s, s, s);
+        c.fill();
+      }
     }
-    // つかんでいるアリ
-    const holding = heldAnt();
-    if (holding && pointer) {
+    // つかんでいるアリ。誰を持っているか分かるよう、倍率に関わらず名前の札を付ける。
+    if (antHeld && pointer) {
       c.save();
       c.globalAlpha = 0.25;
       c.fillStyle = "#000";
@@ -1053,7 +1176,7 @@ export function mountScene(
       c.ellipse(pointer.x, pointer.y + 12, 15, 4, 0, 0, Math.PI * 2);
       c.fill();
       c.restore();
-      ant(c, pointer.x, pointer.y - 6, 1, t * 16, "walk", look(holding), 1.1);
+      ant(c, pointer.x, pointer.y - 6, 1, t * 16, "walk", look(antHeld.owner), 1.1);
     }
     antSpots = spots;
     for (const e of world.events) {
@@ -1116,7 +1239,7 @@ export function mountScene(
       c.strokeRect(box.x, box.y, box.w, box.h);
       c.restore();
     };
-    const label = (text: string, x: number, y: number, warn: boolean, maxWidth = Infinity) => {
+    const label = (text: string, x: number, y: number, warn: boolean, maxWidth = Infinity, flipLeftOf?: number) => {
       c.save();
       c.font = `bold ${13 * px}px "Yu Gothic UI",sans-serif`;
       // 隣のエリアの札と重ならないよう、枠の幅に収まらない名前は末尾を「…」にする。
@@ -1124,6 +1247,9 @@ export function mountScene(
       while (shown.length > 1 && c.measureText(shown).width + 18 * px > maxWidth) shown = shown.slice(0, -2) + "…";
       text = shown;
       const w = c.measureText(text).width + 18 * px;
+      // 指の横に出す札は、画面の右端で切れるなら指の左側へ回す。
+      const right = cam.x + width / 2 / (base * z) - 8 * px;
+      if (flipLeftOf !== undefined && x + w > right) x = Math.max(flipLeftOf - w, cam.x - width / 2 / (base * z) + 8 * px);
       c.fillStyle = warn ? "#7d2f22ee" : "#2f1c10dd";
       c.beginPath();
       c.roundRect(x, y - 20 * px, w, 26 * px, 8 * px);
@@ -1166,6 +1292,26 @@ export function mountScene(
         }
         c.restore();
       }
+    }
+    if (antHeld && pointer) {
+      // 離す前に、離すと何が起きるかを一言で出す。落とせないお菓子の上では理由を赤で出す。
+      const target = antOver && antOver !== antHeld.from ? antHeld.targets.get(antOver) : undefined;
+      const hint = antOver
+        ? antOver === antHeld.from
+          ? "もとのお菓子"
+          : (target?.text ?? "ここには落とせません")
+        : antHeld.from
+          ? "離すと、このお菓子の担当から外す"
+          : "お菓子の上で離すと担当";
+      const name = memberName(antHeld.owner);
+      label(
+        name ? `${name}：${hint}` : hint,
+        pointer.x + 18 * px,
+        pointer.y - 30 * px,
+        !!antOver && antOver !== antHeld.from && !target?.ok,
+        Infinity,
+        pointer.x - 18 * px,
+      );
     }
     if (held?.kind === "rubber" && pointer) {
       const box = boxFromDrag(held.from, pointer);

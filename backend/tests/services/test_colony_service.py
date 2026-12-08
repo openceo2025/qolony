@@ -5,6 +5,7 @@ from datetime import date, datetime
 import pytest
 
 from app.tms_core.db.models import Task
+from app.tms_core.db.repository import NewTaskInput
 from app.tms_core.domain.colony import ColonyPermissionError
 from app.tms_core.services.colony import ColonyService, FrameInput, Keep, SpotInput
 from app.tms_core.services.core import UserInputError
@@ -396,3 +397,144 @@ def test_keep_freezes_what_was_laid_out_automatically_but_cannot_move_placed_thi
     assert _placement(colony, ids["top"], legacy) == {"X": 400, "Y": 0, "W": 400, "H": 300}
     # 置き場所のあるエリアは keep では動かない。
     assert _placement(colony, ids["top"], placed)["X"] == 2000
+
+
+# ---- 采配: アリをつかんでお菓子へ運ぶ・外す（2026-12-08）----
+
+
+def _pieces(repository, sweet_id: str, assignees: list[str], creator: str) -> list[str]:
+    """お菓子を割ったかけらを作る（割る API と同じく、親の下に末端を並べる）。"""
+    sweet = repository.get_task(sweet_id)
+    ids = []
+    for index, assignee in enumerate(assignees):
+        task = repository.create_task(
+            NewTaskInput(
+                ProjectId=sweet.ProjectId,
+                ParentTaskId=sweet_id,
+                Name=f"かけら{index + 1}",
+                Type="Task",
+                AssigneeUserId=assignee,
+                CreatorUserId=creator,
+                StartDate=sweet.StartDate,
+                EndDate=sweet.EndDate,
+                AssignedManHour=60,
+                PlannedDeliverables=[],
+            )
+        )
+        ids.append(task.Id)
+    return ids
+
+
+def _status(repository, task_id: str, status: str) -> None:
+    with repository._session() as session:
+        session.get(Task, task_id).Status = status
+
+
+def _owner(repository, task_id: str) -> str:
+    return repository.get_task(task_id).AssigneeUserId
+
+
+def test_dropping_an_ant_on_an_unsplit_sweet_makes_it_theirs(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    crumb = _crumb(colony, ids["top"], area_id, (500, 100))
+    result = colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb)
+    assert _owner(repository, crumb) == ids["worker"]
+    assert result["taken"] == [{"task_id": crumb, "from_user_id": ids["top"]}]
+    assert result["changes"] == [{"task_id": crumb, "from_user_id": ids["top"], "to_user_id": ids["worker"]}]
+    # 2回目は、もうその人の担当なので断る。
+    with pytest.raises(UserInputError, match="もうworkerの担当"):
+        colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb)
+
+
+def test_split_sweet_hands_out_unclaimed_pieces_then_shares_from_the_busiest(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    sugar = _crumb(colony, ids["top"], area_id, (500, 100), size=1)
+    one, two, three = _pieces(repository, sugar, [ids["top"]] * 3, ids["top"])
+    # 置いた人（社長）が持っているかけらは、まだ誰にも渡していない。最初のアリが全部もらう。
+    colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=sugar)
+    assert [_owner(repository, t) for t in (one, two, three)] == [ids["worker"]] * 3
+    # 次のアリは、いちばん多く持っている人から1つ分けてもらう。
+    colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=sugar)
+    owners = [_owner(repository, t) for t in (one, two, three)]
+    assert owners.count(ids["worker"]) == 2 and owners.count(ids["other"]) == 1
+    # お菓子そのもの（親）の担当は置いた人のまま。
+    assert _owner(repository, sugar) == ids["top"]
+
+
+def test_releasing_returns_not_started_work_to_whoever_placed_the_sweet(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    colony.set_role(ids["top"], ids["mentor"], "chief")
+    sugar = _crumb(colony, ids["mentor"], area_id, (500, 100), size=1)
+    started, waiting = _pieces(repository, sugar, [ids["worker"], ids["worker"]], ids["mentor"])
+    _status(repository, started, "DuringStart")
+    result = colony.move_ant(ids["top"], ids["worker"], from_sweet_id=sugar, to_sweet_id=None)
+    # 未着手だけ置いた人（係長）に戻り、着手中のかけらは本人のまま。
+    assert _owner(repository, waiting) == ids["mentor"]
+    assert _owner(repository, started) == ids["worker"]
+    assert result["home_user_id"] == ids["mentor"] and result["kept"] == 1
+    # 着手中しか残っていなければ外せない。
+    with pytest.raises(UserInputError, match="着手しています"):
+        colony.move_ant(ids["top"], ids["worker"], from_sweet_id=sugar, to_sweet_id=None)
+
+
+def test_released_work_falls_back_to_the_area_and_then_the_operator(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    colony.set_role(ids["top"], ids["mentor"], "chief")
+    # 置いた人が外される本人なら、エリアの担当（社長）へ戻る。
+    own = _crumb(colony, ids["mentor"], area_id, (500, 100))
+    colony.move_ant(ids["top"], ids["mentor"], from_sweet_id=own, to_sweet_id=None)
+    assert _owner(repository, own) == ids["top"]
+    # 社長が置いた社長のお菓子を社長自身が外すと、戻す人がいない。
+    mine = _crumb(colony, ids["top"], area_id, (650, 100))
+    with pytest.raises(UserInputError, match="戻す人がいません"):
+        colony.move_ant(ids["top"], ids["top"], from_sweet_id=mine, to_sweet_id=None)
+
+
+def test_moving_an_ant_between_sweets_is_all_or_nothing(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 600, 300))
+    first = _crumb(colony, ids["top"], area_id, (500, 100))
+    second = _crumb(colony, ids["top"], area_id, (750, 100))
+    colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=first)
+    colony.move_ant(ids["top"], ids["worker"], from_sweet_id=first, to_sweet_id=second)
+    assert _owner(repository, first) == ids["top"]
+    assert _owner(repository, second) == ids["worker"]
+    # 落とした先で渡せるものが無ければ、元からも外さない。
+    _status(repository, first, "Completion")
+    third = _crumb(colony, ids["top"], area_id, (900, 100))
+    colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=third)
+    with pytest.raises(UserInputError, match="食べ終わっています"):
+        colony.move_ant(ids["top"], ids["other"], from_sweet_id=third, to_sweet_id=first)
+    assert _owner(repository, third) == ids["other"]
+
+
+def test_members_move_only_their_own_ant_and_timed_work_stays(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 600, 300))
+    crumb = _crumb(colony, ids["top"], area_id, (500, 100))
+    with pytest.raises(ColonyPermissionError, match="係長以上"):
+        colony.move_ant(ids["worker"], ids["other"], from_sweet_id=None, to_sweet_id=crumb)
+    # 一般は未着手の仕事を自分で引き受け、自分で戻せる。
+    colony.move_ant(ids["worker"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb)
+    assert _owner(repository, crumb) == ids["worker"]
+    colony.move_ant(ids["worker"], ids["worker"], from_sweet_id=crumb, to_sweet_id=None)
+    assert _owner(repository, crumb) == ids["top"]
+    # タイマーで計っている仕事は動かさない。
+    colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb)
+    repository.start_timer(ids["worker"], crumb, datetime(2026, 11, 20, 9, 0), False, None)
+    with pytest.raises(UserInputError, match="着手済み・実績のある仕事は外せません"):
+        colony.move_ant(ids["top"], ids["worker"], from_sweet_id=crumb, to_sweet_id=None)
+    with pytest.raises(UserInputError, match="タイマーで計っています"):
+        colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=crumb)
+
+
+def test_ants_cannot_be_dropped_on_an_area_itself(tmp_path) -> None:
+    colony, _, _, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    _crumb(colony, ids["top"], area_id, (500, 100))
+    with pytest.raises(UserInputError, match="エリアには落とせません"):
+        colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=area_id)

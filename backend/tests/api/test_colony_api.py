@@ -45,3 +45,41 @@ def test_president_digs_room_and_members_join(tmp_path, monkeypatch) -> None:
         "/api/colony/contributions", params={"user_id": ids["worker"], "year_month": "2026-05"}
     ).json()
     assert len(contributions["Months"]) == 6
+
+
+def test_moving_ants_assigns_and_releases_through_the_api(tmp_path, monkeypatch) -> None:
+    client, ids = _client(tmp_path, monkeypatch)
+    area = client.post(
+        "/api/colony/areas",
+        json={"user_id": ids["top"], "name": "エリア", "end_date": "2026-12-01", "x": 400, "y": 0, "w": 400, "h": 300},
+    ).json()["task_id"]
+    sweet = client.post(
+        "/api/colony/sweets",
+        json={
+            "user_id": ids["top"],
+            "area_task_id": area,
+            "name": "仕事",
+            "size": 0,
+            "assigned_manhour": 60,
+            "end_date": "2026-11-30",
+            "x": 500,
+            "y": 100,
+        },
+    ).json()["task_id"]
+    res = client.post(
+        "/api/colony/ants/move",
+        json={"user_id": ids["top"], "member_user_id": ids["worker"], "to_sweet_id": sweet},
+    )
+    assert res.status_code == 200
+    assert res.json()["changes"] == [{"task_id": sweet, "from_user_id": ids["top"], "to_user_id": ids["worker"]}]
+    # 一般は他人のアリを動かせない（理由つきの 403）。
+    res = client.post(
+        "/api/colony/ants/move",
+        json={"user_id": ids["other"], "member_user_id": ids["worker"], "from_sweet_id": sweet},
+    )
+    assert res.status_code == 403 and "係長以上" in res.json()["detail"]
+    res = client.post(
+        "/api/colony/ants/move",
+        json={"user_id": ids["worker"], "member_user_id": ids["worker"], "from_sweet_id": sweet},
+    )
+    assert res.status_code == 200 and res.json()["home_user_id"] == ids["top"]

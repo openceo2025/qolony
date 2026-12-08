@@ -20,6 +20,7 @@ from app.tms_core.domain.colony import (
     SWEET_LABELS,
     ROLES,
     ColonyPermissionError,
+    Piece,
     Rect,
     TeamNode,
     can_assign,
@@ -28,7 +29,11 @@ from app.tms_core.domain.colony import (
     can_dig_room,
     can_edit_team_members,
     can_manage_members,
+    can_move_ant,
     can_move_sweet,
+    home_of,
+    pieces_to_release,
+    pieces_to_take,
     can_place_sweet,
     can_rename_team,
     can_set_role,
@@ -110,6 +115,30 @@ class Keep:
 
     Areas: tuple[FrameInput, ...] = ()
     Sweets: tuple[SpotInput, ...] = ()
+
+
+def _sweet_label(task) -> str:
+    """お菓子の名前を「」でくくる。iQUAVIS 由来の改行の印は空白にする。"""
+    return "「" + " ".join(str(task.Name or "").replace("_x000D_", " ").split()) + "」"
+
+
+def _take_refusal(reason: str, label: str, member_name: str, pieces: list[Piece], name_of) -> str:
+    """アリをお菓子へ落とせない理由。frontend/src/colony/crewRules.ts の takeRefusal と同じ文面。"""
+    if reason == "finished":
+        return f"{label}はもう食べ終わっています"
+    if reason == "already":
+        return f"{label}はもう{member_name}の担当です"
+    if reason == "locked":
+        piece = next((p for p in pieces if p.Status not in ("Completion", "Abort")), None)
+        holder = name_of(piece.AssigneeUserId) if piece else "だれか"
+        if piece and piece.Timing:
+            return f"{label}は{holder}がタイマーで計っています。計測中の仕事は付け替えません"
+        if piece and piece.Status == "NotStart":
+            return f"{label}には{holder}の実績があります。実績のある仕事は付け替えません"
+        return f"{label}は{holder}が着手しています。着手済みの仕事は付け替えません"
+    if reason == "none":
+        return f"{label}に渡せる未着手のかけらがありません"
+    return f"{label}の残りのかけらは1人1つずつ担当しています。割ってかけらを増やしてください"
 
 
 def _month_start(value: date) -> date:
@@ -651,6 +680,163 @@ class ColonyService:
         for row in rows:
             merged[row["TaskId"]] = row
         return list(merged.values())
+
+    # ---- 采配: アリを動かす（2026-12-08 社長要望） ----
+
+    def move_ant(
+        self,
+        actor_id: str,
+        member_id: str,
+        *,
+        from_sweet_id: str | None,
+        to_sweet_id: str | None,
+    ) -> dict[str, Any]:
+        """アリを動かす。from だけ = そのお菓子から外す、to だけ = そのお菓子の担当にする、両方 = 付け替え。
+
+        決まりは domain/colony.py（pieces_to_take / pieces_to_release / home_of）。
+        付け替えは、落とした先で渡せるかけらが無ければ元からも外さない（途中まで動いた状態を作らない）。
+        """
+        actor = self._actor(actor_id)
+        role = self._role(actor)
+        member = self.repository.get_user(member_id)
+        if member is None or not member.IsActive:
+            raise UserInputError("そのメンバーは巣にいません")
+        if not can_move_ant(role, actor_id=actor.Id, member_id=member.Id):
+            raise ColonyPermissionError("ほかの人のアリを動かせるのは係長以上です（一般は自分のアリだけ）")
+        if not from_sweet_id and not to_sweet_id:
+            raise UserInputError("どのお菓子からどこへ動かすかを指定してください")
+        if from_sweet_id == to_sweet_id:
+            return {"status": "ok", "changes": [], "released": [], "taken": [], "kept": 0, "home_user_id": None}
+
+        tasks = self.repository.list_tasks(self.tms.get_project().Id)
+        by_id = {task.Id: task for task in tasks}
+        children: dict[str, list[Any]] = defaultdict(list)
+        for task in tasks:
+            if task.ParentTaskId and task.ParentTaskId in by_id:
+                children[task.ParentTaskId].append(task)
+        for siblings in children.values():
+            siblings.sort(key=self.tms._wbs_sibling_sort_key)
+        excluded = self.tms._iquavis_sync_excluded_task_ids(tasks)
+        timing = {timer.TaskId for timer in self.repository.list_running_timers()}
+        users = {user.Id: user for user in self.repository.list_users()}
+        active_ids = {user_id for user_id, user in users.items() if user.IsActive}
+
+        def name_of(user_id: str | None) -> str:
+            user = users.get(user_id or "")
+            return display_user_name(user) if user else "（不明）"
+
+        def top_of(task_id: str) -> str:
+            current = task_id
+            for _ in range(256):
+                parent = by_id[current].ParentTaskId
+                if not parent or parent not in by_id:
+                    return current
+                current = parent
+            return current
+
+        def height_of(task_id: str, guard: int = 0) -> int:
+            if guard > 64:
+                return 0
+            return max((height_of(child.Id, guard + 1) + 1 for child in children.get(task_id, [])), default=0)
+
+        def sweet(task_id: str):
+            task = by_id.get(task_id)
+            if task is None or task.Id in excluded:
+                raise UserInputError("お菓子が見つかりません")
+            if (top_of(task.Id) == task.Id and children.get(task.Id)) or height_of(task.Id) > 3:
+                raise UserInputError("アリはお菓子の上に落としてください（エリアには落とせません）")
+            return task
+
+        def pieces_of(root) -> list[Piece]:
+            leaves: list[Any] = []
+
+            def walk(task, guard: int = 0) -> None:
+                kids = [kid for kid in children.get(task.Id, []) if kid.Id not in excluded]
+                if not kids or guard > 8:
+                    leaves.append(task)
+                    return
+                for kid in kids:
+                    walk(kid, guard + 1)
+
+            walk(root)
+            return [
+                Piece(
+                    Id=leaf.Id,
+                    AssigneeUserId=leaf.AssigneeUserId,
+                    Status=leaf.Status,
+                    ActualMinutes=int(leaf.ActualManHour or 0),
+                    Timing=leaf.Id in timing,
+                )
+                for leaf in leaves
+            ]
+
+        def home_for(root) -> str | None:
+            area = by_id[top_of(root.Id)]
+            return home_of(member.Id, [root.CreatorUserId, area.AssigneeUserId, actor.Id], active_ids)
+
+        changes: dict[str, str] = {}
+        released: list[str] = []
+        kept = 0
+        home: str | None = None
+        if from_sweet_id:
+            source = sweet(from_sweet_id)
+            pieces, kept, reason = pieces_to_release(pieces_of(source), member_id=member.Id)
+            label = _sweet_label(source)
+            if reason == "nothing":
+                raise UserInputError(f"{name_of(member.Id)}は{label}の担当ではありません")
+            if reason == "locked":
+                raise UserInputError(
+                    f"{name_of(member.Id)}は{label}に着手しています。着手済み・実績のある仕事は外せません"
+                )
+            home = home_for(source)
+            if home is None:
+                raise UserInputError(
+                    f"{label}の仕事を戻す人がいません（置いた人・エリアの担当・操作した人がみな{name_of(member.Id)}です）"
+                )
+            for piece in pieces:
+                changes[piece.Id] = home
+            released = [piece.Id for piece in pieces]
+
+        taken: list[dict[str, str]] = []
+        if to_sweet_id:
+            target = sweet(to_sweet_id)
+            # 付け替えなら、元から外した後の姿で落とした先を判断する（同じ人が両方に関わることはないが念のため）。
+            pieces = [
+                Piece(
+                    Id=piece.Id,
+                    AssigneeUserId=changes.get(piece.Id, piece.AssigneeUserId),
+                    Status=piece.Status,
+                    ActualMinutes=piece.ActualMinutes,
+                    Timing=piece.Timing,
+                )
+                for piece in pieces_of(target)
+            ]
+            chosen, reason = pieces_to_take(
+                pieces, member_id=member.Id, pool_id=home_for(target), active_ids=active_ids
+            )
+            if reason:
+                raise UserInputError(_take_refusal(reason, _sweet_label(target), name_of(member.Id), pieces, name_of))
+            for piece in chosen:
+                taken.append({"task_id": piece.Id, "from_user_id": piece.AssigneeUserId})
+                changes[piece.Id] = member.Id
+
+        if changes:
+            self.repository.update_task_assignees(changes)
+            for task_id in changes:
+                self.repository.mark_task_updated_by(task_id, actor.Id)
+            # 担当者は iQUAVIS へ送らない項目なので、同期キューには入れない（reassign_task_subtree_assignee と同じ）。
+            self.tms.recompute_all_task_progress()
+        return {
+            "status": "ok",
+            "changes": [
+                {"task_id": task_id, "from_user_id": by_id[task_id].AssigneeUserId, "to_user_id": user_id}
+                for task_id, user_id in changes.items()
+            ],
+            "released": released,
+            "taken": taken,
+            "kept": kept,
+            "home_user_id": home,
+        }
 
     def assign(self, actor_id: str, task_id: str, assignee_id: str) -> None:
         actor = self._actor(actor_id)

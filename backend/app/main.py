@@ -385,6 +385,15 @@ class ColonyAssignBody(BaseModel):
     expected_revision: str | None = None
 
 
+class ColonyAntMoveBody(BaseModel):
+    """アリを動かす。from だけ = 外す、to だけ = 担当にする、両方 = 付け替え（どちらもお菓子のタスクID）。"""
+
+    user_id: str
+    member_user_id: str
+    from_sweet_id: str | None = None
+    to_sweet_id: str | None = None
+
+
 class TaskCreateBody(BaseModel):
     name: str
     assignee_user_id: str
@@ -1666,6 +1675,19 @@ def assign_colony_task(task_id: str, body: ColonyAssignBody) -> dict[str, Any]:
     with _guard_task_revision(rt, task_id, body.expected_revision, operator_user_id=body.user_id):
         rt.colony.assign(body.user_id, task_id, body.assignee_user_id)
         return _task_mutation_payload(rt, task_id)
+
+
+@app.post("/api/colony/ants/move")
+def move_colony_ant(body: ColonyAntMoveBody) -> dict[str, Any]:
+    rt = get_runtime()
+    # 渡すかけらはサーバーがいまの中身で決める（古い画面を基にしない）ので、版の照合はせず排他だけかける。
+    with _guard_task_mutation():
+        return rt.colony.move_ant(
+            body.user_id,
+            body.member_user_id,
+            from_sweet_id=body.from_sweet_id,
+            to_sweet_id=body.to_sweet_id,
+        )
 
 
 @app.get("/api/admin/infeasibility")

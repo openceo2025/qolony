@@ -6,12 +6,22 @@ import { Icon } from "../colony/Icon";
 import { candy } from "../colony/art";
 import { areaProblem, clampInto } from "../colony/groundEdit";
 import { buildProjectColony, colonyCanEdit, draftFood, planSplit, type SweetKind } from "../colony/liveModel";
+import {
+  ANT_REFUSAL,
+  antMoveText,
+  canMoveAnt,
+  crewIndex,
+  planAntMove,
+  rosterAnts,
+  type AntMove,
+  type CrewContext,
+} from "../colony/crewRules";
 import { nest, positionAt } from "../colony/model";
 import type { Box, Kind, Mark, Point, WorldEvent } from "../colony/model";
 import { ROOT_ROOM, NURSERY_ROOM, STORAGE_ROOM, canDigBelow, canEditRoom, layoutNest, roleLabel, sweetSizeLabel } from "../colony/nestModel";
 import { mountNest, type NestLevel, type NestSceneState } from "../colony/nestScene";
 import { nestScores, periodOptions } from "../colony/achievementView";
-import { mountScene, type SceneState } from "../colony/scene";
+import { mountScene, type AntTarget, type SceneState } from "../colony/scene";
 import { formatDisplayText } from "../lib/displayText";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import type {
@@ -106,7 +116,6 @@ type NestPanel = { kind: "ant"; id: string } | { kind: "room"; id: string } | { 
 type Overlay =
   | { kind: "chalk"; world: Point; screen: Point }
   | { kind: "erase"; policy: string; screen: Point }
-  | { kind: "assign"; owner: string; food: string; options: Task[] }
   | { kind: "dig"; parent: string }
   | null;
 /** 落としたばかりのお菓子。保存が返ってきて実物が地図に出るまで、落とした場所にそのまま描く。 */
@@ -127,8 +136,37 @@ const draftAreaId = "draft-area";
 const spotOf = (box: Box): ColonyPlacement => ({ X: box.x, Y: box.y, W: box.w, H: box.h });
 const pointSpot = (p: Point): ColonyPlacement => ({ X: p.x, Y: p.y, W: null, H: null });
 
+/** 役職の高い順。巣のまわりのアリは社長から順に、巣の正面から並ぶ。 */
+const roleOrder: ColonyRole[] = ["president", "manager", "chief", "member"];
+
 export function ColonyView(props: Props) {
-  const { tasks, users, members, project, user, timer, selectedId } = props;
+  const { users, members, project, user, timer, selectedId } = props;
+  /**
+   * 采配の結果を、保存の返事を待たずに描く分（タスクID → 新しい担当者）。
+   * 再取得したタスクが同じ担当になったら外す（CLAUDE.md 5.7.1: 保存中の変更を再取得で消さない）。
+   */
+  const [crewOverlay, setCrewOverlay] = useState<Record<string, string>>({});
+  const tasks = useMemo(() => {
+    if (!Object.keys(crewOverlay).length) return props.tasks;
+    const names = new Map(users.map((u) => [u.Id, u.Name]));
+    return props.tasks.map((task) => {
+      const who = crewOverlay[task.Id];
+      return who && who !== task.AssigneeUserId ? { ...task, AssigneeUserId: who, AssigneeName: names.get(who) ?? task.AssigneeName } : task;
+    });
+  }, [props.tasks, crewOverlay, users]);
+  useEffect(() => {
+    setCrewOverlay((current) => {
+      const ids = Object.keys(current);
+      if (!ids.length) return current;
+      const byId = new Map(props.tasks.map((task) => [task.Id, task]));
+      const next = { ...current };
+      for (const id of ids) {
+        const task = byId.get(id);
+        if (!task || task.AssigneeUserId === current[id]) delete next[id];
+      }
+      return Object.keys(next).length === ids.length ? current : next;
+    });
+  }, [props.tasks]);
   const queryClient = useQueryClient();
   const [showClosed, setShowClosed] = useState(false);
   const [panel, setPanel] = useState<"list" | "task" | null>(selectedId ? "task" : null);
@@ -246,11 +284,21 @@ export function ColonyView(props: Props) {
     for (const team of org?.Teams ?? []) for (const id of team.MemberIds) map.set(id, [...(map.get(id) ?? []), team.Emblem]);
     return map;
   }, [org]);
-  const idle = useMemo(() => {
-    const busy = new Set((world.project?.crew ?? []).filter((a) => a.mode !== "carry").map((a) => a.owner));
-    return activeUsers.filter((u) => !busy.has(u.Id)).map((u) => u.Id);
-  }, [world, activeUsers]);
   const roles = org?.Roles;
+  // 在籍者全員を巣の入口のまわりに（役職の高い順、同じ役職は一覧の順）。担当中の人も、ここからつかめる。
+  const roster = useMemo(() => {
+    const rank = (id: string) => {
+      const index = roleOrder.indexOf(roles?.[id] ?? "member");
+      return index < 0 ? roleOrder.length : index;
+    };
+    const ordered = activeUsers.map((u, i) => ({ id: u.Id, i })).sort((a, b) => rank(a.id) - rank(b.id) || a.i - b.i);
+    return rosterAnts(
+      ordered.map((o) => o.id),
+      world.project?.crew ?? [],
+    );
+  }, [activeUsers, roles, world]);
+  /** 采配の判断に使う親子表。ドラッグのたびに作り直さないよう、タスクが変わったときだけ作る。 */
+  const crew = useMemo(() => crewIndex(tasks), [tasks]);
   const viewerRole: ColonyRole = org?.ViewerRole ?? (user?.IsTopManager ? "president" : "member");
   const permissions = org?.Permissions;
   const layout = useMemo(
@@ -298,7 +346,7 @@ export function ColonyView(props: Props) {
     roles,
     emblems,
     policies: org?.Policies,
-    idle,
+    roster,
   });
   sceneState.current = {
     ...sceneState.current,
@@ -309,15 +357,16 @@ export function ColonyView(props: Props) {
     roles,
     emblems,
     policies: org?.Policies,
-    idle,
+    roster,
     // 書き換えられる吹き出しを出している間は、お菓子の読むだけの吹き出しを重ねない。
     hideFoodNotes: !!cardRoot,
   };
   const handlers = useRef<{
     pick: (p: Point, id: string | null) => void;
     enterNest: () => void;
-    canDragAnt: (owner: string) => boolean;
-    dropAnt: (owner: string, food: string) => void;
+    antRefusal: (owner: string, from: string | null) => string | null;
+    antTargets: (owner: string, from: string | null) => Map<string, AntTarget>;
+    dropAnt: (owner: string, from: string | null, to: string | null) => void;
     nestRoom: (id: string | null) => void;
     nestAnt: (id: string) => void;
     nestDrop: (antId: string, from: string | null, to: string | null) => void;
@@ -336,7 +385,8 @@ export function ColonyView(props: Props) {
   }
   useEffect(() => {
     if (!toast) return;
-    const timeout = window.setTimeout(() => setToast(null), toast.error ? 5200 : 2600);
+    // アリを動かしたときの「…から外しました。仕事は…に戻ります」は長いので、読み切れるだけ出しておく。
+    const timeout = window.setTimeout(() => setToast(null), toast.error ? 5200 : toast.text.length > 24 ? 4200 : 2600);
     return () => window.clearTimeout(timeout);
   }, [toast]);
   /** 自動で並んでいたものを、いま見えている位置で固める分（置いた・動かしたもの以外が跳ねないように）。 */
@@ -508,27 +558,35 @@ export function ColonyView(props: Props) {
         setMode("inside");
       }, 520);
     },
-    canDragAnt(owner) {
-      return !!user?.IsActive && (!!permissions?.AssignOthers || owner === actor);
+    antRefusal(owner, from) {
+      if (!user?.IsActive || !org) return "読み込み中です。少し待ってからつかんでください";
+      if (!canMoveAnt(!!permissions?.AssignOthers, actor, owner)) return ANT_REFUSAL;
+      if (!from) return null;
+      // お菓子のまわりのアリは、外せる仕事が無ければ（着手済みだけなど）つかんだ瞬間に断る。
+      const plan = planAntMove(crew, crewContext(), { member: owner, from, to: null });
+      return plan.ok ? null : plan.reason;
     },
-    dropAnt(owner, food) {
-      const options = visibleTasks.filter(
-        (task) =>
-          foodOf.get(task.Id) === food &&
-          !parentIds.has(task.Id) &&
-          !isTerminalTaskStatus(task.Status) &&
-          task.AssigneeUserId !== owner &&
-          (permissions?.AssignOthers || task.Status === "NotStart"),
-      );
-      if (!options.length) {
-        say(`${nameOf(owner)}に割り振れる残りのかけらがありません`, true);
-        return;
+    antTargets(owner, from) {
+      const ctx = crewContext();
+      const targets = new Map<string, AntTarget>();
+      for (const food of displayWorld.foods) {
+        if (food.id === from) continue;
+        if (food.draft) {
+          targets.set(food.id, { ok: false, text: "置いたばかりのお菓子です。保存が終わるまで待ってください" });
+          continue;
+        }
+        const plan = planAntMove(crew, ctx, { member: owner, from, to: food.id });
+        targets.set(
+          food.id,
+          plan.ok
+            ? { ok: true, text: from ? "ここへ移す" : plan.taken.length > 1 ? `かけら${plan.taken.length}つを担当` : "担当にする" }
+            : { ok: false, text: plan.reason },
+        );
       }
-      if (options.length === 1) {
-        void assign(owner, options[0]);
-        return;
-      }
-      setOverlay({ kind: "assign", owner, food, options });
+      return targets;
+    },
+    dropAnt(owner, from, to) {
+      void moveAnt({ member: owner, from, to });
     },
     nestRoom(id) {
       if (tool === "dig") {
@@ -648,13 +706,55 @@ export function ColonyView(props: Props) {
     },
   };
 
-  async function assign(owner: string, task: Task) {
-    setOverlay(null);
-    await act(
-      () => api.colonyAssign(actor, task.Id, owner, task.Revision),
-      `「${formatDisplayText(task.Name)}」を${nameOf(owner)}に割り振りました`,
-      true,
-    );
+  function crewContext(): CrewContext {
+    return {
+      actor,
+      active: new Set(activeUsers.map((u) => u.Id)),
+      timing: new Set(timer ? [timer.TaskId] : []),
+      nameOf,
+      sweetName: (id) => formatDisplayText(tasks.find((t) => t.Id === id)?.Name) || "お菓子",
+    };
+  }
+  /**
+   * アリを動かす（担当にする・外す・付け替え）。聞かずにすぐ描き（新しい担当のアリがお菓子のまわりで待つ）、
+   * 保存が通らなければ元に戻して理由を出す。渡すかけらの最終判断はサーバー（ColonyService.move_ant）。
+   */
+  async function moveAnt(move: AntMove) {
+    const index = crew;
+    const ctx = crewContext();
+    const plan = planAntMove(index, ctx, move);
+    if (!plan.ok) {
+      say(plan.reason, true);
+      return;
+    }
+    if (!Object.keys(plan.changes).length) return;
+    setCrewOverlay((current) => ({ ...current, ...plan.changes }));
+    const forget = (changes: Record<string, string>) =>
+      setCrewOverlay((current) => {
+        const next = { ...current };
+        for (const [id, who] of Object.entries(changes)) if (next[id] === who) delete next[id];
+        return next;
+      });
+    try {
+      const result = await api.colonyMoveAnt(actor, move.member, move.from, move.to);
+      const actual = Object.fromEntries(result.changes.map((c) => [c.task_id, c.to_user_id]));
+      // サーバーが実際に替えた分で描き直す（その間にほかの人が動かしていれば、予想と違うことがある）。
+      forget(Object.fromEntries(Object.entries(plan.changes).filter(([id]) => !(id in actual))));
+      setCrewOverlay((current) => ({ ...current, ...actual }));
+      say(
+        antMoveText(index, ctx, move, {
+          kept: result.kept,
+          home: result.home_user_id,
+          taken: result.taken.map((t) => ({ id: t.task_id, from: t.from_user_id })),
+        }),
+      );
+      props.onRefresh();
+      // 再取得が別の変更で食い違っても、被せたままにしない。
+      window.setTimeout(() => forget(actual), 15000);
+    } catch (error) {
+      forget(plan.changes);
+      say(error instanceof Error ? error.message : String(error), true);
+    }
   }
 
   useEffect(() => {
@@ -662,8 +762,10 @@ export function ColonyView(props: Props) {
       pick: (point, id) => handlers.current?.pick(point, id),
       zoom: setZoom,
       enterNest: () => handlers.current?.enterNest(),
-      canDragAnt: (owner) => handlers.current?.canDragAnt(owner) ?? false,
-      dropAnt: (owner, food) => handlers.current?.dropAnt(owner, food),
+      // null は「つかめる」。?? で置き換えると全部断ってしまうので、handlers が無いときだけ待たせる。
+      antRefusal: (owner, from) => (handlers.current ? handlers.current.antRefusal(owner, from) : "読み込み中です"),
+      antTargets: (owner, from) => handlers.current?.antTargets(owner, from) ?? new Map(),
+      dropAnt: (owner, from, to) => handlers.current?.dropAnt(owner, from, to),
       canDragSweet: (id) => handlers.current?.canDragSweet(id) ?? false,
       moveSweet: (id, to) => handlers.current?.moveSweet(id, to),
       chalkLine: (points, size) => handlers.current?.chalkLine(points, size),
@@ -867,7 +969,7 @@ export function ColonyView(props: Props) {
                     title={
                       locked
                         ? `${sweetSizeLabel[size]}を置けるのは${roleLabel[sizeNeed[size]]}以上です`
-                        : `${sweetSizeLabel[size]}をつかんでエリアへ落とす`
+                        : `${sweetSizeLabel[size]}をつかんでエリアへ落とす（見積 ${sizeMinutes[size] / 60}MH）`
                     }
                     onPointerDown={(e: ReactPointerEvent) => {
                       if (locked) return;
@@ -878,6 +980,8 @@ export function ColonyView(props: Props) {
                   >
                     <SweetIcon kind={kind} size={40} />
                     <small>{sweetSizeLabel[size]}</small>
+                    {/* 置いたときの見積の初期値（2026-12-08 社長要望）。数字は sizeMinutes から作る。 */}
+                    <b className="slot-mh">{sizeMinutes[size] / 60}MH</b>
                     {locked && <i aria-hidden="true">🔒</i>}
                   </button>
                 );
@@ -964,7 +1068,7 @@ export function ColonyView(props: Props) {
                   ? "地面をドラッグして線を引く · クリックで文字を書く · 書いた線や字をクリックすると消せる · Escで終わる"
                   : tool === "area"
                     ? "空いた地面をドラッグして新しいエリアを作る · 枠の中をドラッグで移動 · 角や辺をドラッグで大きさを変える · Escで終わる"
-                    : "お菓子をクリックで編集・ドラッグで場所を変える · アリをつかんでお菓子へ運ぶと割り振り · 巣の入口で巣の中へ"}
+                    : "お菓子をクリックで編集・ドラッグで場所を変える · 巣のまわりのアリをお菓子へ運ぶと担当、お菓子のアリを外へ出すと外す · 巣の入口で巣の中へ"}
               </div>
             )}
             {panel && (
@@ -1268,26 +1372,6 @@ export function ColonyView(props: Props) {
                 やめる
               </button>
             </div>
-          </div>
-        )}
-        {overlay?.kind === "assign" && (
-          <div className="center-card" role="dialog" aria-label="割り振るかけらを選ぶ">
-            <h3>{nameOf(overlay.owner)}にどのかけらを任せますか？</h3>
-            <ul>
-              {overlay.options.slice(0, 30).map((task) => (
-                <li key={task.Id}>
-                  <button type="button" disabled={pending} onClick={() => void assign(overlay.owner, task)}>
-                    <b>{formatDisplayText(task.Name)}</b>
-                    <small>
-                      いま: {task.AssigneeName || "担当未定"} · {statusName[task.Status] ?? task.Status}
-                    </small>
-                  </button>
-                </li>
-              ))}
-            </ul>
-            <button type="button" className="tool-btn" onClick={() => setOverlay(null)}>
-              やめる
-            </button>
           </div>
         )}
         {overlay?.kind === "dig" && (

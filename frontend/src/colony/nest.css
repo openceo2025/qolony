@@ -107,6 +107,20 @@
 .colony .slot canvas {
   pointer-events: none;
 }
+/* 手持ちのお菓子の見積の初期値。鍵（右上）と重ならないよう左上に置く。 */
+.colony .slot .slot-mh {
+  position: absolute;
+  top: 2px;
+  left: 3px;
+  padding: 0 3px;
+  border-radius: 6px;
+  background: #fff8e8d9;
+  color: #7a4326;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 13px;
+  pointer-events: none;
+}
 .colony .slot .chalk-stick {
   width: 30px;
   height: 9px;

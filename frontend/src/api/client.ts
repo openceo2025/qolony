@@ -2,6 +2,7 @@
   BulkTaskAssigneeResponse,
   BulkTaskFieldsResponse,
   ColonyAchievements,
+  ColonyAntMoveResult,
   ColonyContributions,
   DatabaseList,
   ColonyFrame,
@@ -203,6 +204,17 @@ export const api = {
     request<{ status: string }>("/api/colony/layout", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  /** アリを動かす。from だけ = 外す、to だけ = 担当にする、両方 = 付け替え（どちらもお菓子のタスクID）。 */
+  colonyMoveAnt: (userId: string, memberUserId: string, fromSweetId: string | null, toSweetId: string | null) =>
+    request<ColonyAntMoveResult>("/api/colony/ants/move", {
+      method: "POST",
+      body: JSON.stringify({
+        user_id: userId,
+        member_user_id: memberUserId,
+        from_sweet_id: fromSweetId,
+        to_sweet_id: toSweetId,
+      }),
     }),
   colonyAssign: (userId: string, taskId: string, assigneeUserId: string, expectedRevision?: string) =>
     request<TaskMutationResult>(`/api/colony/tasks/${encodeURIComponent(taskId)}/assign`, {

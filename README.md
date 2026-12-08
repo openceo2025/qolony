@@ -86,7 +86,14 @@ entrance takes you underground. There are no separate pages for viewing and edit
 - The president can write **policy in chalk** on the ground. It is only a reminder everyone sees —
   like a company motto on the wall — and has no effect on anything else.
 - **Place work** by grabbing a sweet from the hand tray at the bottom and dropping it into an area.
-- **Assign work** by grabbing an ant and dropping it on a sweet.
+  Each slot shows the default estimate (1 / 4 / 8 / 16 MH).
+- **Assign work** by grabbing an ant and dropping it on a sweet. Every member stands around the nest,
+  busy or not; zoom in to see their names and pick them up. While you carry an ant, the sweets it can
+  take glow green and the others glow red with the reason.
+  - Drop an ant that works on a sweet anywhere off the sweets to **release** that person: their
+    unstarted work goes back to whoever placed the sweet (or the area's owner). Drop it on another
+    sweet to **move** them. Started work, work with recorded time, and timed work never move.
+  - Chiefs and above can move anyone's ant; members can move only their own.
 
 ### Inside the nest — the organization
 

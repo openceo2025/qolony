@@ -625,6 +625,17 @@ export interface ColonySpot {
   x: number;
   y: number;
 }
+/** アリを動かした結果（POST /api/colony/ants/move）。サーバーが実際に替えた担当。 */
+export interface ColonyAntMoveResult {
+  status: string;
+  changes: { task_id: string; from_user_id: string; to_user_id: string }[];
+  /** 外したかけら。戻した先は home_user_id。 */
+  released: string[];
+  taken: { task_id: string; from_user_id: string }[];
+  /** 着手済みなどで本人に残したかけらの数。 */
+  kept: number;
+  home_user_id: string | null;
+}
 /** いま画面に見えている位置。自動で並んでいたものを固め、置いたもの以外が跳ねないようにする。 */
 export interface ColonyKeep {
   areas: ColonyFrame[];

@@ -231,6 +231,98 @@ def layout_problem(
     return None
 
 
+# ---- 采配: アリをつかんでお菓子へ運ぶ・外す（2026-12-08 社長要望） ----
+# 巣のまわりのアリ（在籍者全員）をお菓子へ落とすと担当になる。お菓子のまわりのアリをつまんで外へ離すと外れる。
+# 別のお菓子へ離すと付け替え（元から外して、落とした先の担当にする）。
+# 担当者は必須なので「担当なし」は作らない。外した仕事は「戻す人」（home_of）が持つ。
+# 動かすのは未着手・実績0・計測中でないかけらだけ。着手済みの仕事は采配で勝手に付け替えない
+# （実績と担当の対応が崩れる。どうしても替えるときはタスク詳細・WBS の担当変更を使う）。
+# frontend/src/colony/crewRules.ts に同じ決まりがある（ドラッグ中の手がかりと、返事を待たずに描くため）。
+
+TERMINAL_STATUSES: frozenset[str] = frozenset({"Completion", "Abort"})
+
+
+@dataclass(frozen=True)
+class Piece:
+    """お菓子のかけら（末端のタスク）。並びは WBS 順。"""
+
+    Id: str
+    AssigneeUserId: str
+    Status: str
+    ActualMinutes: int = 0
+    Timing: bool = False
+
+
+def piece_movable(piece: Piece) -> bool:
+    """采配で担当を動かせるかけら。未着手で、実績が無く、タイマーで計っていないものだけ。"""
+    return piece.Status == "NotStart" and piece.ActualMinutes <= 0 and not piece.Timing
+
+
+def can_move_ant(role: str | None, *, actor_id: str, member_id: str) -> bool:
+    """係長以上は誰のアリでも動かせる。一般は自分のアリだけ（未着手の仕事を自分で引き受ける・戻す）。"""
+    return role_rank(role) >= role_rank("chief") or actor_id == member_id
+
+
+def home_of(member_id: str, candidates: Iterable[str | None], active_ids: set[str]) -> str | None:
+    """外した仕事を戻す人。候補（お菓子を置いた人 → エリアの担当 → 操作した人）のうち、本人でない最初の在籍者。"""
+    for candidate in candidates:
+        if candidate and candidate != member_id and candidate in active_ids:
+            return candidate
+    return None
+
+
+def pieces_to_take(
+    pieces: list[Piece], *, member_id: str, pool_id: str | None, active_ids: set[str]
+) -> tuple[list[Piece], str | None]:
+    """アリをお菓子へ落としたとき、その人に渡すかけら。渡せなければ理由のコードを返す。
+
+    - 残りのかけらが1つ（割っていない）なら、それを渡す（前の担当から替わる）。
+    - 2つ以上なら、まだ誰にも渡していないかけら（戻す人 pool_id か、外したメンバーが持っている）を全部渡す。
+    - 全部渡し済みなら、いちばん多く（2つ以上）持っている人から1つ（その人の WBS 順で最後のもの）を分けてもらう。
+    理由のコード: finished = 食べ終わっている / already = もう全部その人の担当 /
+    locked = 残り1つが着手済みなど / none = 渡せる未着手のかけらが無い / full = みんな1つずつ持っている
+    """
+    open_pieces = [piece for piece in pieces if piece.Status not in TERMINAL_STATUSES]
+    if not open_pieces:
+        return [], "finished"
+    candidates = [piece for piece in open_pieces if piece.AssigneeUserId != member_id]
+    if not candidates:
+        return [], "already"
+    movable = [piece for piece in candidates if piece_movable(piece)]
+    if len(open_pieces) == 1:
+        return (movable, None) if movable else ([], "locked")
+    if not movable:
+        return [], "none"
+    unclaimed = [
+        piece for piece in movable if piece.AssigneeUserId == pool_id or piece.AssigneeUserId not in active_ids
+    ]
+    if unclaimed:
+        return unclaimed, None
+    held: dict[str, list[Piece]] = {}
+    for piece in movable:
+        held.setdefault(piece.AssigneeUserId, []).append(piece)
+    order = {piece.Id: index for index, piece in enumerate(pieces)}
+    # いちばん多く持っている人。同じ数なら、最後のかけらが WBS で後ろにある人。
+    busiest = max(held.values(), key=lambda own: (len(own), order[own[-1].Id]))
+    if len(busiest) < 2:
+        return [], "full"
+    return [busiest[-1]], None
+
+
+def pieces_to_release(pieces: list[Piece], *, member_id: str) -> tuple[list[Piece], int, str | None]:
+    """お菓子のまわりのアリを外へ離したとき、その人から外すかけらと、着手済みで残すかけらの数。
+
+    理由のコード: nothing = そのお菓子に担当が無い / locked = 着手済みなどで外せるものが無い
+    """
+    mine = [piece for piece in pieces if piece.AssigneeUserId == member_id and piece.Status not in TERMINAL_STATUSES]
+    if not mine:
+        return [], 0, "nothing"
+    movable = [piece for piece in mine if piece_movable(piece)]
+    if not movable:
+        return [], len(mine), "locked"
+    return movable, len(mine) - len(movable), None
+
+
 def is_ancestor(team_id: str, maybe_descendant_id: str | None, teams: Iterable[TeamNode]) -> bool:
     """部屋の付け替えで輪ができないかを調べる。"""
     parents = {team.Id: team.ParentTeamId for team in teams}
