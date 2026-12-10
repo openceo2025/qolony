@@ -12,10 +12,10 @@ import {
   roles,
 } from "./model";
 import { landscape } from "./landscape";
-import type { Accessory, AreaFrame, Box, CrewAnt, Food, Point, World } from "./model";
+import type { Accessory, AreaFrame, Box, CrewAnt, Food, Mark, Point, World } from "./model";
 import { mapAnnotations, roamingProfiles, type AntAnchor } from "./annotations";
 import { drawSweet, drawSweetFar } from "./sweetArt";
-import { carryPose } from "./liveModel";
+import { carryPose, sweetEdgeGap, sweetFrame } from "./liveModel";
 import { roleAccessory } from "./nestModel";
 import {
   GRID,
@@ -37,12 +37,21 @@ import type { RosterAnt } from "./crewRules";
 /** これより引いて見ているときは、アリを点、お菓子を簡単な形で描く（会社規模で重くしないため）。 */
 const farScale = 0.42;
 /**
- * これより寄ると、アリの頭の下に名前を出し、アリをつかめる（画面上の倍率 = base × z）。
+ * これより寄ると、アリの足元に名前を出す（画面上の倍率 = base × z）。
  * 巣の中の PERSON_ZOOM（アリの名前が出る倍率）と同じ。課長目線（100%）ではもう名前が読める。
+ * アリをつかめるのは、もう少し引いた GRAB_ZOOM から（お菓子と同じ）。
  */
 export const NAME_ZOOM = 0.75;
 /** アリをつかめる距離（地面の座標）。 */
 const ANT_REACH = 20;
+/** アリの体の上（ANT_REACH に対する割合）。ここを押したら、下にお菓子があってもアリをつかむ。 */
+const ANT_BODY = 0.8;
+/** お菓子とアリをつかめる倍率（base × z）。これより引くと、押してドラッグは地図を動かすだけ。 */
+const GRAB_ZOOM = 0.55;
+/** アリやお菓子を持ったまま、画面の端からこの幅（px）に入ると地図を送る。 */
+const EDGE_ZONE = 56;
+/** 端の奥（画面の外）まで持っていったときの送る速さ（画面上の px/秒）。 */
+const EDGE_SPEED = 1100;
 /** 落とせるお菓子の手がかり。ok = 落とすと担当になる、text = 離す前に出す一言（断るときは理由）。 */
 export interface AntTarget {
   ok: boolean;
@@ -107,7 +116,7 @@ type Grab =
   | { kind: "ant"; owner: string; from: string | null; targets: Map<string, AntTarget> }
   /** つかめないアリをつかもうとした。動かした瞬間に理由を1回だけ出す。 */
   | { kind: "refused"; reason: string; told: boolean }
-  | { kind: "sweet"; id: string; base: Point; from: Point; area: AreaFrame | null }
+  | { kind: "sweet"; id: string; base: Point; from: Point; area: AreaFrame | null; size: number }
   | { kind: "stroke"; points: Point[] }
   | { kind: "rubber"; from: Point }
   | { kind: "area"; area: AreaFrame; handle: Handle | "move"; from: Point; preview: Box; delta: Point; problem: string | null; clamp: "contents" | "min" | null };
@@ -128,6 +137,8 @@ const clampMessage = {
 };
 export const zoomLimit = { min: 0.25, max: 3.5 };
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+/** 実タスクのお菓子の寸法。PoC の種類（ビスケット・ぐるぐるキャンディー）には無い。 */
+const frameOfKind = (kind: string) => (sweetFrame as Record<string, (typeof sweetFrame)[keyof typeof sweetFrame] | undefined>)[kind];
 export function zoomAt(camera: Point, anchor: Point, oldZoom: number, newZoom: number): Point {
   const ratio = oldZoom / newZoom;
   return { x: anchor.x + (camera.x - anchor.x) * ratio, y: anchor.y + (camera.y - anchor.y) * ratio };
@@ -305,9 +316,12 @@ export function mountScene(
   let active = true;
   /** 直前のフレームで描いたアリ（つかむための当たり判定）。from = いるお菓子（巣のまわりなら null）。 */
   let antSpots: { owner: string; p: Point; from: string | null }[] = [];
-  /** 点のいちばん近くにいるアリと、その距離（ANT_REACH で割った 0〜1）。 */
+  /**
+   * 点のいちばん近くにいるアリと、その距離（ANT_REACH で割った 0〜1）。
+   * お菓子と同じ倍率（GRAB_ZOOM）からつかめる。名前の札が出る前でも、つかめば指の横に名前を出す。
+   */
   function antAt(p: Point) {
-    if (base * z < NAME_ZOOM) return null;
+    if (base * z < GRAB_ZOOM) return null;
     let best: { owner: string; from: string | null; d: number } | null = null;
     for (const spot of antSpots) {
       const d = Math.hypot(p.x - spot.p.x, p.y - (spot.p.y - 12)) / ANT_REACH;
@@ -361,18 +375,18 @@ export function mountScene(
   }
   const hit = (p: Point, now: number) => hitTest(p, now)?.id ?? null;
   /**
-   * 押した点でつかむもの。アリとお菓子が重なるときは、中心に近い方をつかむ
-   * （お菓子の真ん中を押せばお菓子、縁に立つアリの上を押せばアリ）。
-   * 近い方がつかめないもので、もう一方がつかめるなら、つかめる方にする。
+   * 押した点でつかむもの。アリはお菓子の上に描くので、アリの体を押したらアリをつかむ。
+   * アリの体から少し外れた所では、中心に近い方をつかむ（お菓子の真ん中を押せばお菓子）。
+   * アリを押したのにつかめないときは、理由を出すだけで、お菓子ごと動かしはしない（2026-12-10 社長指摘:
+   * お菓子のそばのアリを外そうとすると、お菓子ごと動いてしまった）。
    */
   function pickGrab(p: Point): Grab | null {
     const ant = antAt(p);
-    const food = base * z >= 0.55 ? hitTest(p, Date.now()) : null;
+    const food = base * z >= GRAB_ZOOM ? hitTest(p, Date.now()) : null;
     // antRefusal の null は「つかめる」。?? で既定の文を入れると全部断ってしまう。
     const refusal = !ant ? null : cb.antRefusal ? cb.antRefusal(ant.owner, ant.from) : "このアリは動かせません";
     const sweetOk = !!food && !!cb.canDragSweet?.(food.id);
-    let pickAnt = !!ant && (!food || ant.d < food.d);
-    if (pickAnt && refusal && sweetOk) pickAnt = false;
+    let pickAnt = !!ant && (!food || ant.d < ANT_BODY || ant.d < food.d);
     if (!pickAnt && ant && !refusal && food && !sweetOk) pickAnt = true;
     if (pickAnt && ant) {
       if (refusal) return { kind: "refused", reason: refusal, told: false };
@@ -381,7 +395,7 @@ export function mountScene(
     }
     if (food && sweetOk) {
       const f = read().world.foods.find((item) => item.id === food.id)!;
-      return { kind: "sweet", id: f.id, base: { x: f.x, y: f.y }, from: p, area: areaOfFood(f.id) };
+      return { kind: "sweet", id: f.id, base: { x: f.x, y: f.y }, from: p, area: areaOfFood(f.id), size: f.size ?? 30 };
     }
     return null;
   }
@@ -534,7 +548,8 @@ export function mountScene(
         cb.notice?.("お菓子は自分のエリアの中で動かしてください（別のエリアへは移せません）");
         return;
       }
-      cb.moveSweet?.(grab.id, grab.area ? clampInto(grab.area.box, to) : to);
+      // 大きなお菓子ほど枠の内側へ寄せる（描いたお菓子が枠からはみ出さないように）。
+      cb.moveSweet?.(grab.id, grab.area ? clampInto(grab.area.box, to, sweetEdgeGap(grab.size)) : to);
       return;
     }
     if (grab.kind === "stroke" && strokeLength(grab.points) > 14 / (base * z)) {
@@ -609,6 +624,27 @@ export function mountScene(
     }
     e.preventDefault();
   };
+  /**
+   * つかんだアリ（とお菓子）を画面の端へ持っていくと、その向きへ地図を送る（2026-12-10 社長要望:
+   * 遠くのお菓子は画面の外なので、持ったまま運べるように）。端に近いほど速く、画面の外まで出すといちばん速い。
+   */
+  function edgeScroll(dt: number) {
+    if (!drag?.moved || !screenAim || (drag.grab.kind !== "ant" && drag.grab.kind !== "sweet")) return;
+    const push = (v: number, size: number) =>
+      v < EDGE_ZONE ? -clamp((EDGE_ZONE - v) / EDGE_ZONE, 0, 1) : v > size - EDGE_ZONE ? clamp((v - (size - EDGE_ZONE)) / EDGE_ZONE, 0, 1) : 0;
+    const vx = push(screenAim.x, width),
+      vy = push(screenAim.y, height);
+    if (!vx && !vy) return;
+    // 画面上の速さ（px/秒）を地面の距離へ。端の入り口ではゆっくり、奥ほど速く。
+    const speed = (EDGE_SPEED * dt) / 1000 / (base * z);
+    const dx = Math.sign(vx) * Math.pow(Math.abs(vx), 1.6) * speed,
+      dy = Math.sign(vy) * Math.pow(Math.abs(vy), 1.6) * speed;
+    const moved = bounds({ x: cam.x + dx, y: cam.y + dy });
+    goal = bounds({ x: goal.x + (moved.x - cam.x), y: goal.y + (moved.y - cam.y) });
+    cam = moved;
+    // カーソルは止まっていても地面は動いている。持っているものが指に付いてくるよう、地面の位置を取り直す。
+    pointer = toWorld(screenAim);
+  }
   const ro = new ResizeObserver(resize);
   ro.observe(canvas);
   resize();
@@ -627,6 +663,7 @@ export function mountScene(
     const inv = lerp(1 / z, 1 / target, blend);
     z = 1 / inv;
     cam = { x: lerp(cam.x, goal.x, blend), y: lerp(cam.y, goal.y, blend) };
+    edgeScroll(dt);
     const level = Math.round(z * 100);
     if (level !== lastZoom) {
       lastZoom = level;
@@ -720,6 +757,46 @@ export function mountScene(
       c.stroke();
       c.restore();
     }
+    // エリアの名前は 76% から 200% まで地面に書いておく（2026-12-10 社長要望。以前は 76〜85% でしか出ず、
+    // 寄るとすぐ消えた）。76% より引くと区画の札（annotations.ts）が名前を出す。200% を超えたら消す。
+    // 文字の大きさは画面上でいつも同じ。枠の上端が画面の外へ出たら、見えている枠の中の上の方へ寄せる。
+    // エリアの編集中は枠の上に札で出すので、ここでは書かない。
+    const areaNamesShown = tool !== "area" && z >= 0.76 && level <= 200;
+    const areaName = (m: Mark) => {
+      const unit = 1 / (base * z);
+      const xs = m.points.map((q) => q.x),
+        ys = m.points.map((q) => q.y);
+      const left = Math.min(...xs),
+        right = Math.max(...xs),
+        top = Math.min(...ys),
+        bottom = Math.max(...ys);
+      const viewLeft = cam.x - marginX,
+        viewRight = cam.x + marginX,
+        viewTop = cam.y - marginY,
+        viewBottom = cam.y + marginY;
+      if (right < viewLeft || left > viewRight || bottom < viewTop || top > viewBottom) return;
+      c.save();
+      c.textAlign = "left";
+      c.font = `600 ${14 * unit}px "Yu Gothic UI",sans-serif`;
+      const w = c.measureText(m.name).width;
+      // いつもの場所は枠の上端の中ほど（以前と同じ）。
+      const peak = m.points.reduce((v, p) => (p.y < v.y ? p : v), m.points[0]);
+      let x = peak.x + 15,
+        y = peak.y + 22;
+      // 画面の外へ出るなら、見えている所へ寄せる。上は一覧のボタンと凡例の下まで。
+      x = Math.max(viewLeft + 12 * unit, Math.min(x, viewRight - w - 12 * unit));
+      y = Math.max(y, viewTop + 70 * unit);
+      // ただし枠の外へは出さない（隣のエリアの名前と取り違えないように）。
+      x = Math.max(left + 10 * unit, Math.min(x, right - w - 10 * unit));
+      y = Math.min(y, bottom - 12 * unit);
+      c.lineJoin = "round";
+      c.lineWidth = 3.5 * unit;
+      c.strokeStyle = "#fbe2adcc";
+      c.strokeText(m.name, x, y);
+      c.fillStyle = "#715d3b";
+      c.fillText(m.name, x, y);
+      c.restore();
+    };
     world.marks.forEach((m, i) => {
       if (movingArea && m.team === movingArea.area.id)
         m = { ...m, points: m.points.map((q) => ({ x: q.x + movingArea.delta.x, y: q.y + movingArea.delta.y })) };
@@ -734,7 +811,11 @@ export function mountScene(
             : "#fff0cf"
         : "#95724b";
       chalk(c, m.points, !!m.team, m.color && macro > 0.12 ? m.color : color, isRounded(m), macro, base * z);
-      if (z >= 0.76 && (!m.team || z < 0.86)) {
+      if (m.team) {
+        if (areaNamesShown) areaName(m);
+        return;
+      }
+      if (z >= 0.76) {
         const p = m.points.reduce((v, p) => (p.y < v.y ? p : v), m.points[0]);
         c.save();
         c.textAlign = "left";
@@ -1035,8 +1116,8 @@ export function mountScene(
         show = chosen || over || z > 1.48,
         bar = show || z > 0.8;
       if (bar) {
-        // 板チョコは割る前から大きいので、期日の札は板の上に出す。
-        const y = f.kind === "lollipop" ? -113 * (f.piece ? 0.72 : 1) : f.kind === "chocolate" ? -82 : f.kind === "bonbon" ? -60 : -54;
+        // 期日の札はお菓子の絵の上に出す（大きなお菓子ほど高い。sweetFrame）。アリはこの札の下に紋章が来るように立つ。
+        const y = f.kind === "lollipop" ? -113 * (f.piece ? 0.72 : 1) : (frameOfKind(f.kind)?.lift ?? -54);
         if (show || d.risk) pill(c, (d.risk ? "!  " : "") + d.label, 0, y, d.risk);
         c.fillStyle = "#f9e5b7";
         c.beginPath();
@@ -1049,7 +1130,7 @@ export function mountScene(
         c.textAlign = "center";
         c.font = 'bold 11px "Yu Gothic UI",sans-serif';
         c.fillStyle = "#53352d";
-        c.fillText(f.name, 0, f.kind === "chocolate" ? 56 : f.kind === "bonbon" ? 40 : 29);
+        c.fillText(f.name, 0, frameOfKind(f.kind)?.name ?? 29);
       }
       c.restore();
     }

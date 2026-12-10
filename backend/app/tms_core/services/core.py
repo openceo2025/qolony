@@ -995,6 +995,24 @@ class TmsService:
             stack.extend(child.Id for child in children_by_parent.get(task_id, []))
         return collected
 
+    def forget_deleted_tasks(self, task_ids: set[str]) -> None:
+        """消したタスクを AppState の記録（同期対象外のルート・競合）から外す。
+
+        どちらも JSON にタスクIDを持つ。残すと、消したタスクの競合が採択画面に残ったり、
+        同じIDを指す古い除外が残ったりする。
+        """
+        if not task_ids:
+            return
+        root_ids = self.get_iquavis_sync_excluded_root_ids()
+        if root_ids & task_ids:
+            self.repository.set_state(
+                IQUAVIS_SYNC_EXCLUDED_ROOTS_STATE_KEY, serialize_excluded_root_state(root_ids - task_ids)
+            )
+        conflicts = parse_conflict_state(self.repository.get_state(IQUAVIS_TASK_CONFLICT_STATE_KEY))
+        remaining = {task_id: conflict for task_id, conflict in conflicts.items() if task_id not in task_ids}
+        if len(remaining) != len(conflicts):
+            self.repository.set_state(IQUAVIS_TASK_CONFLICT_STATE_KEY, serialize_conflict_state(remaining))
+
     def get_iquavis_sync_excluded_root_ids(self) -> set[str]:
         return parse_excluded_root_state(self.repository.get_state(IQUAVIS_SYNC_EXCLUDED_ROOTS_STATE_KEY))
 

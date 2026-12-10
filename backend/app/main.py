@@ -11,13 +11,14 @@ from typing import Any, Iterator, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.api.charts import HAS_MATPLOTLIB, render_progress_chart_png
 from app.api.user_facing_text import normalize_user_facing_text
 from app.api.serializers import to_jsonable
+from app.change_feed import FEED, DayChangeWatch, ExternalWriteWatch, TaskViewCache, event_stream
 from app.db_files import describe, list_db_files, normalize_db_name, write_choice
 from app.runtime import Runtime, build_runtime
 from app.iquavis.sync import IquavisConflictPermissionError, IquavisConflictStaleError
@@ -178,6 +179,7 @@ FRONTEND_DIST_DIR = FRONTEND_ROOT_DIR / "dist"
 
 runtime: Runtime | None = None
 background_task: asyncio.Task | None = None
+external_watch_task: asyncio.Task | None = None
 server_started_at: datetime | None = None
 
 
@@ -201,7 +203,62 @@ def _switch_database(path: Path) -> Runtime:
     finally:
         current.engine.dispose()
     logger.info("database switched: %s (primary=%s)", fresh.db_path, fresh.is_primary_db)
+    # 開いている画面へ知らせる（DB の名前が変わったら画面は読み直す）。
+    FEED.bump_all()
     return fresh
+
+
+# すべてのエンジンの書き込みを拾って、開いている画面へ知らせる（app/change_feed.py）。
+FEED.install()
+_task_view: TaskViewCache | None = None
+_task_view_guard = Lock()
+
+
+def _task_view_cache(rt: Any) -> TaskViewCache:
+    """タスク一覧の覚え。DB を切り替えたら（Runtime が変わったら）作り直す。"""
+    global _task_view
+    with _task_view_guard:
+        if _task_view is None or _task_view.owner is not rt:
+            _task_view = TaskViewCache(rt, lambda: to_jsonable(rt.service.list_tasks()))
+        return _task_view
+
+
+def _current_db_name() -> str:
+    return runtime.db_path.name if runtime is not None else ""
+
+
+def _close_streams_on_exit() -> None:
+    """Ctrl+C などで止めるとき、開いている知らせの流れ（/api/changes/stream）を先に閉じる。
+
+    uvicorn は応答中の接続が終わるまで待ってから止まる。知らせの流れは終わらないので、閉じないと
+    「Waiting for connections to close」のまま止まらない。uvicorn が付けた止め方の前に1段はさむ。
+    """
+    import signal
+
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous = signal.getsignal(sig)
+        except (ValueError, OSError):
+            continue
+        if getattr(previous, "_qolony_closes_streams", False):
+            continue
+
+        def handler(signum: int, frame: Any, previous: Any = previous) -> None:
+            FEED.close_streams()
+            if callable(previous):
+                previous(signum, frame)
+            elif signum == signal.SIGINT:
+                raise KeyboardInterrupt
+
+        handler._qolony_closes_streams = True  # type: ignore[attr-defined]
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            # メインスレッド以外（テストなど）では付けられない。
+            pass
 
 
 def _sanitize_sync_status_message(message: str) -> str:
@@ -670,33 +727,61 @@ async def _handle_task_conflict(request: Request, exc: TaskConflictError):  # ty
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global background_task, server_started_at
+    global background_task, external_watch_task, server_started_at
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     server_started_at = datetime.now()
+    FEED.closing = False
+    _close_streams_on_exit()
     logger.info("startup: begin runtime initialization")
     get_runtime()
     logger.info("startup: runtime initialized")
     _run_guarded_task_mutation(get_runtime().service.finalize_daily_actuals_if_due)
     logger.info("startup: daily actual finalize check completed")
     background_task = asyncio.create_task(_background_loop())
+    external_watch_task = asyncio.create_task(_watch_external_writes())
     logger.info("startup: QOLONY is ready")
 
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    global background_task
-    if background_task is not None:
-        background_task.cancel()
+    global background_task, external_watch_task
+    FEED.close_streams()
+    for task in (background_task, external_watch_task):
+        if task is None:
+            continue
+        task.cancel()
         try:
-            await background_task
+            await task
         except asyncio.CancelledError:
             pass
-        background_task = None
+    background_task = None
+    external_watch_task = None
     if runtime is not None:
         runtime.iquavis_sync.close()
+
+
+async def _watch_external_writes() -> None:
+    """別のプロセス（手で動かす同期 CLI など）が DB へ書いたら、また日付が変わったら、開いている画面へ知らせる。"""
+    watch = ExternalWriteWatch(FEED)
+    day = DayChangeWatch(FEED)
+    day.check()
+    try:
+        while True:
+            await asyncio.sleep(5)
+            day.check()
+            rt = runtime
+            if rt is None:
+                continue
+            try:
+                await asyncio.to_thread(watch.check, rt.engine)
+            except Exception:
+                logger.exception("external write watch error")
+                watch.close()
+    finally:
+        watch.close()
 
 
 async def _background_loop() -> None:
@@ -723,6 +808,22 @@ async def _background_loop() -> None:
 def health() -> dict[str, str]:
     # 画面は使っている DB の名前が変わったら読み直す（別の PC で DB を切り替えたとき）。
     return {"status": "ok", "database": get_runtime().db_path.name}
+
+
+@app.get("/api/changes")
+def get_changes() -> dict[str, Any]:
+    """種類ごとの変更番号（知らせの流れと同じ中身）。"""
+    return {"boot": FEED.boot, "db": _current_db_name(), "versions": FEED.versions()}
+
+
+@app.get("/api/changes/stream")
+async def stream_changes() -> StreamingResponse:
+    """データが変わったことを画面へ知らせる流れ（Server-Sent Events）。画面は1つにつき1本だけ開く。"""
+    return StreamingResponse(
+        event_stream(FEED, _current_db_name),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 class DatabaseBody(BaseModel):
@@ -944,9 +1045,21 @@ def export_member_link_targets(workbook_path: str | None = None) -> dict[str, An
 
 
 @app.get("/api/tasks")
-def list_tasks() -> list[dict[str, Any]]:
-    rt = get_runtime()
-    return to_jsonable(rt.service.list_tasks())
+def list_tasks(force: bool = Query(False)) -> Response:
+    # 組み立てた一覧を全員で使い回す。タスクが変わったときだけ組み立て直す（app/change_feed.py）。
+    body = _task_view_cache(get_runtime()).snapshot_body(force=force)
+    return Response(content=body, media_type="application/json")
+
+
+@app.get("/api/tasks/delta")
+def list_tasks_delta(
+    key: str | None = Query(None),
+    since: int | None = Query(None),
+    force: bool = Query(False),
+) -> Response:
+    """画面が持っている一覧（key と version）からの差分。続きが分からなければ全件を返す（full）。"""
+    body = _task_view_cache(get_runtime()).delta_body(key, since, force=force)
+    return Response(content=body, media_type="application/json")
 
 
 @app.get("/api/tasks/my")
@@ -1669,6 +1782,14 @@ def arrange_colony(body: ColonyLayoutBody) -> dict[str, Any]:
     return {"status": "ok"}
 
 
+@app.post("/api/colony/sweets/{task_id}/delete")
+def delete_colony_sweet(task_id: str, body: ColonyActorBody) -> dict[str, Any]:
+    rt = get_runtime()
+    # 消してよいかはサーバーがいまの中身（状態・実績・記録・タイマー）で決めるので、版の照合はせず排他だけかける。
+    with _guard_task_mutation():
+        return rt.colony.delete_sweet(body.user_id, task_id)
+
+
 @app.post("/api/colony/tasks/{task_id}/assign")
 def assign_colony_task(task_id: str, body: ColonyAssignBody) -> dict[str, Any]:
     rt = get_runtime()
@@ -1862,14 +1983,33 @@ def board_page() -> FileResponse:
     for root in (FRONTEND_DIST_DIR, FRONTEND_ROOT_DIR):
         page = root / "board.html"
         if page.is_file():
-            return FileResponse(page)
+            return FileResponse(page, headers={"Cache-Control": "no-cache"})
     raise HTTPException(status_code=404, detail="管理ボードの画面がまだ作られていません（frontend をビルドしてください）")
 
 
+class FrontendFiles(StaticFiles):
+    """画面のファイル。HTML は開くたびに新しいか確かめさせ、名前に版の入った assets は長く使わせる。
+
+    以前は何も付けていなかったので、ブラウザが古い index.html を何時間も使い続けることがあった。
+    古い index.html は、更新で消えた古い部品（assets/ColonyView-xxxx.js など）を読みに行き、
+    巣の外が開けなくなる（2026-12-10 の確認で実際に起きた）。確かめるだけなら変わっていないとき 304 で済む。
+    """
+
+    def file_response(self, full_path: Any, stat_result: Any, scope: Any, status_code: int = 200) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        path = Path(full_path)
+        if path.suffix.lower() == ".html":
+            response.headers["Cache-Control"] = "no-cache"
+        elif path.parent.name == "assets":
+            # vite が中身から名前を付ける（中身が変われば名前も変わる）ので、同じ名前のものは使い回してよい。
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 if FRONTEND_DIST_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")
+    app.mount("/", FrontendFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")
 elif FRONTEND_ROOT_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_ROOT_DIR), html=True), name="frontend")
+    app.mount("/", FrontendFiles(directory=str(FRONTEND_ROOT_DIR), html=True), name="frontend")
 
 
 

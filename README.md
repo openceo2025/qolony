@@ -80,16 +80,21 @@ entrance takes you underground. There are no separate pages for viewing and edit
 - **Areas** are framed plots on the ground: one per top-level task, a rough division of the business.
 - **Sweets** are the pieces of work inside an area. Their size says how far the work may be broken down:
   crumb (one task, not split), sugar cube (1 level), wrapped candy (2 levels), chocolate bar (3 levels).
+  Bigger work comes as a roll cake, a whole cake, a watermelon and a candy house (president only).
 - Started work is being **eaten** by ants; finished work is **carried home** and the sweet loses that piece.
   Ants walk between the nest and their sweets, and paths used by more ants get worn wider.
 - Zooming in reveals details in leader-line callouts and each ant's team emblems above its head.
 - The president can write **policy in chalk** on the ground. It is only a reminder everyone sees —
   like a company motto on the wall — and has no effect on anything else.
 - **Place work** by grabbing a sweet from the hand tray at the bottom and dropping it into an area.
-  Each slot shows the default estimate (1 / 4 / 8 / 16 MH).
+  Each slot shows the default estimate (1 / 2 / 4 / 8 / 16 / 40 / 80 / 160 MH); the tray shows four at a
+  time and slides left and right.
+- **Delete** a sweet by selecting it and pressing Delete (or "削除" on its card), then confirming.
+  Started, finished or timed work is never deleted — cancel it instead.
 - **Assign work** by grabbing an ant and dropping it on a sweet. Every member stands around the nest,
   busy or not; zoom in to see their names and pick them up. While you carry an ant, the sweets it can
-  take glow green and the others glow red with the reason.
+  take glow green and the others glow red with the reason. Carry the ant to the edge of the screen to
+  scroll toward sweets that are out of view.
   - Drop an ant that works on a sweet anywhere off the sweets to **release** that person: their
     unstarted work goes back to whoever placed the sweet (or the area's owner). Drop it on another
     sweet to **move** them. Started work, work with recorded time, and timed work never move.
@@ -117,7 +122,7 @@ president sees everyone's.
 
 | Role | Look | Biggest sweet | Can also |
 |---|---|---|---|
-| President (社長) | cigar | chocolate bar | write chalk policy, edit every room, set anyone's role |
+| President (社長) | cigar | candy house (chocolate bar and up are president only) | write chalk policy, edit every room, set anyone's role |
 | Manager (課長) | necktie | wrapped candy | create areas; dig rooms and decide members below the room they lead; appoint chiefs |
 | Chief (係長) | yellow helmet | sugar cube | decide who does what (assign anyone) |
 | Member (一般) | white helmet | crumb | take unstarted work for themselves |
@@ -195,6 +200,9 @@ cd frontend && npx vite     # dev server; /api is proxied to :8000
   - domain rules are pure functions in `backend/app/tms_core/domain/`
   - database access stays in the repository layer
 - Frontend: React + Vite SPA (`frontend/src/`), talks to the backend only through `/api`
+- No polling: when data changes, the server tells each open screen which kinds of data changed over one
+  Server-Sent Events stream (`/api/changes/stream`), and the screen re-reads only those. The task list
+  arrives as a delta since the screen's version (`/api/tasks/delta`). An idle screen makes no requests.
 
 See [AGENTS.md](AGENTS.md) for the product rules the code follows.
 

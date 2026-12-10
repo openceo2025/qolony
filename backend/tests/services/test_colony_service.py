@@ -538,3 +538,99 @@ def test_ants_cannot_be_dropped_on_an_area_itself(tmp_path) -> None:
     _crumb(colony, ids["top"], area_id, (500, 100))
     with pytest.raises(UserInputError, match="エリアには落とせません"):
         colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=area_id)
+
+
+# ---- 板チョコより大きいお菓子・お菓子を消す（2026-12-10）----
+
+
+def test_only_the_president_places_the_four_sweets_bigger_than_chocolate(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    assert colony.get_org(ids["top"])["Permissions"]["MaxSweetSize"] == 7
+    assert colony.get_org(ids["top"])["SweetLabels"]["7"] == "お菓子の家"
+    house = _crumb(colony, ids["top"], area_id, (600, 150), size=7)
+    assert repository.get_task(house).ColonySize == 7
+    colony.set_role(ids["top"], ids["mentor"], "manager")
+    assert colony.get_org(ids["mentor"])["Permissions"]["MaxSweetSize"] == 2
+    with pytest.raises(ColonyPermissionError, match="ロールケーキを置ける役職ではありません"):
+        _crumb(colony, ids["mentor"], area_id, (500, 100), size=4)
+    with pytest.raises(ColonyPermissionError):
+        _crumb(colony, ids["top"], area_id, (500, 100), size=8)
+
+
+def test_a_sweet_nobody_started_is_deleted_with_its_pieces_and_placement(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    colony.set_role(ids["top"], ids["mentor"], "chief")
+    sugar = _crumb(colony, ids["mentor"], area_id, (500, 100), size=1)
+    one, two = _pieces(repository, sugar, [ids["worker"], ids["mentor"]], ids["mentor"])
+    other = _crumb(colony, ids["top"], area_id, (650, 100))
+    with repository._session() as session:
+        session.get(Task, other).PreventedByTaskId = one
+    service.set_iquavis_sync_exclusions(root_task_ids=[two], operator_user_id=ids["top"], excluded=True)
+
+    # 置いた本人でも課長以上でもなければ消せない（担当していても）。
+    with pytest.raises(ColonyPermissionError, match="置いた人と課長以上"):
+        colony.delete_sweet(ids["worker"], sugar)
+    result = colony.delete_sweet(ids["mentor"], sugar)
+    assert sorted(result["deleted"]) == sorted([sugar, one, two])
+    assert result["parent_task_id"] == area_id
+    for task_id in (sugar, one, two):
+        assert repository.get_task(task_id) is None
+    placements = {p.TaskId for p in repository.list_colony_placements()}
+    assert sugar not in placements and area_id in placements
+    # ほかのタスクは残り、消したタスクへの参照と同期対象外の記録だけが外れる。
+    assert repository.get_task(other).PreventedByTaskId is None
+    assert two not in service.get_iquavis_sync_excluded_root_ids()
+    assert repository.get_task(area_id) is not None
+
+
+def test_one_piece_can_be_deleted_and_managers_delete_anyone_s_sweet(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    sugar = _crumb(colony, ids["top"], area_id, (500, 100), size=1)
+    one, two = _pieces(repository, sugar, [ids["top"], ids["top"]], ids["top"])
+    colony.set_role(ids["top"], ids["mentor"], "manager")
+    colony.delete_sweet(ids["mentor"], two)
+    assert repository.get_task(two) is None
+    assert repository.get_task(one) is not None and repository.get_task(sugar) is not None
+    # 中止にしたもの（実績なし）は消せる。
+    _status(repository, one, "Abort")
+    colony.delete_sweet(ids["top"], sugar)
+    assert repository.get_task(sugar) is None and repository.get_task(one) is None
+
+
+def test_started_finished_linked_or_timed_sweets_are_kept(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 600, 300))
+    with pytest.raises(UserInputError, match="エリア（一番上のタスク）"):
+        colony.delete_sweet(ids["top"], area_id)
+
+    started = _crumb(colony, ids["top"], area_id, (500, 100))
+    _status(repository, started, "DuringStart")
+    with pytest.raises(UserInputError, match="着手した・実績のある"):
+        colony.delete_sweet(ids["top"], started)
+
+    done = _crumb(colony, ids["top"], area_id, (650, 100))
+    _status(repository, done, "Completion")
+    with pytest.raises(UserInputError, match="完了した仕事"):
+        colony.delete_sweet(ids["top"], done)
+
+    linked = _crumb(colony, ids["top"], area_id, (800, 100))
+    with repository._session() as session:
+        session.get(Task, linked).IQuavisTaskId = "IQ-1"
+    with pytest.raises(UserInputError, match="iQUAVIS"):
+        colony.delete_sweet(ids["top"], linked)
+
+    timed = _crumb(colony, ids["top"], area_id, (500, 220))
+    repository.start_timer(ids["top"], timed, datetime(2026, 11, 20, 9, 0), False, None)
+    with pytest.raises(UserInputError, match="タイマー"):
+        colony.delete_sweet(ids["top"], timed)
+
+    worked = _crumb(colony, ids["top"], area_id, (650, 220))
+    with repository._session() as session:
+        session.get(Task, worked).ActualManHour = 30
+    with pytest.raises(UserInputError, match="実績のある"):
+        colony.delete_sweet(ids["top"], worked)
+    for task_id in (started, done, linked, timed, worked):
+        assert repository.get_task(task_id) is not None

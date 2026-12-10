@@ -20,12 +20,15 @@ from app.tms_core.domain.colony import (
     SWEET_LABELS,
     ROLES,
     ColonyPermissionError,
+    DeletionItem,
     Piece,
     Rect,
     TeamNode,
     can_assign,
     can_change_leader_or_remove,
     can_create_area,
+    can_delete_sweet,
+    deletion_problem,
     can_dig_room,
     can_edit_team_members,
     can_manage_members,
@@ -837,6 +840,68 @@ class ColonyService:
             "kept": kept,
             "home_user_id": home,
         }
+
+    # ---- お菓子を消す（2026-12-10 社長要望） ----
+
+    def delete_sweet(self, actor_id: str, task_id: str) -> dict[str, Any]:
+        """お菓子（またはそのかけら）を、下のかけらごと消す。
+
+        消せるのは、まだ何も起きていないものだけ（domain/colony.deletion_problem）。
+        消せるのは置いた（割った）本人と課長以上（can_delete_sweet）。エリア（一番上のタスク）はここでは消さない。
+        """
+        actor = self._actor(actor_id)
+        role = self._role(actor)
+        tasks = self.repository.list_tasks(self.tms.get_project().Id)
+        by_id = {task.Id: task for task in tasks}
+        task = by_id.get(task_id)
+        if task is None:
+            raise UserInputError("お菓子が見つかりません。もう消えているかもしれません")
+        label = _sweet_label(task)
+        if not task.ParentTaskId or task.ParentTaskId not in by_id:
+            raise UserInputError(f"{label}はエリア（一番上のタスク）なので、ここでは消せません")
+        # 置いた人: このタスクと、エリアより下の祖先（それを含むお菓子）を作った人。
+        creators: list[str | None] = []
+        current = task
+        for _ in range(256):
+            creators.append(current.CreatorUserId)
+            parent = by_id.get(current.ParentTaskId or "")
+            if parent is None or not parent.ParentTaskId or parent.ParentTaskId not in by_id:
+                break
+            current = parent
+        if not can_delete_sweet(role, actor_id=actor.Id, creator_ids=creators):
+            raise ColonyPermissionError(f"{label}を消せるのは、置いた人と課長以上です")
+        ids = self.tms._collect_task_subtree_ids(task.Id, tasks, self.tms._task_children_by_parent(tasks))
+        records = self.repository.task_ids_with_work_records(sorted(ids))
+        timing = {timer.TaskId for timer in self.repository.list_running_timers()}
+        problem = deletion_problem(
+            label,
+            [
+                DeletionItem(
+                    Name=by_id[item_id].Name,
+                    Status=by_id[item_id].Status,
+                    ActualMinutes=int(by_id[item_id].ActualManHour or 0),
+                    Linked=bool(str(by_id[item_id].IQuavisTaskId or "").strip()),
+                    Records=item_id in records,
+                    Timing=item_id in timing,
+                )
+                for item_id in sorted(ids)
+            ],
+        )
+        if problem:
+            raise UserInputError(problem)
+        parent_id = task.ParentTaskId
+        try:
+            self.repository.delete_tasks(sorted(ids))
+        except ValueError as error:
+            # 確かめてから消すまでの間にタイマーが始まった（記録ができた）。何も消さずに止める。
+            raise UserInputError(
+                f"{label}にいま記録が付いたので消せませんでした。やめるときは中止にしてください"
+            ) from error
+        self.tms.forget_deleted_tasks(ids)
+        # 親（エリアや、割ったお菓子）の進み具合が変わる。iQUAVIS とつながる親なら、ほかの更新と同じく送る列に入れる。
+        changed = self.tms.recompute_all_task_progress() - ids
+        self.tms._queue_iquavis_progress_sync_for_tasks(changed)
+        return {"status": "ok", "deleted": sorted(ids), "parent_task_id": parent_id}
 
     def assign(self, actor_id: str, task_id: str, assignee_id: str) -> None:
         actor = self._actor(actor_id)

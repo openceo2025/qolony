@@ -31,8 +31,11 @@ export const roles = [
 /** scarf/cap/bow は PoC の飾り。cigar 以下は巣の役職（社長=葉巻・課長=ネクタイ・係長=黄ヘルメット・一般=白ヘルメット）。 */
 export type Accessory = "scarf" | "cap" | "bow" | "cigar" | "tie" | "helmet-yellow" | "helmet-white";
 export const kinds = ["sugar", "bonbon", "cookie", "chocolate", "lollipop"] as const;
-/** crumb（かけら）は巣の外で一般が置く、分解しない1つの仕事。PoC の置き場メニューには出さない。 */
-export type Kind = (typeof kinds)[number] | "crumb";
+/**
+ * crumb（かけら）は巣の外で一般が置く、分解しない1つの仕事。PoC の置き場メニューには出さない。
+ * rollcake 以下の4つは板チョコより大きいお菓子（2026-12-10）。実タスクの地図で、社長が手持ちから置いたときだけ出る。
+ */
+export type Kind = (typeof kinds)[number] | "crumb" | "rollcake" | "wholecake" | "watermelon" | "candyhouse";
 export interface WorkDetail {
   input: string;
   output: string;
@@ -60,6 +63,10 @@ export const sweets: Record<Kind, string> = {
   chocolate: "板チョコ",
   lollipop: "ぐるぐるキャンディー",
   crumb: "かけら",
+  rollcake: "ロールケーキ",
+  wholecake: "ホールケーキ",
+  watermelon: "スイカ",
+  candyhouse: "お菓子の家",
 };
 export interface Food extends Point {
   id: string;
@@ -277,7 +284,7 @@ export function makeFood(id: string, name: string, kind: Kind, p: Point, due: nu
     kind,
     ...p,
     due,
-    weight: kind === "crumb" ? 1 : kinds.indexOf(kind) + 1,
+    weight: Math.max(1, kinds.indexOf(kind as (typeof kinds)[number]) + 1),
     owner: null,
     since: null,
     progress: 0,

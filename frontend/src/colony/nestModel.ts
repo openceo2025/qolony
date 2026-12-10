@@ -70,7 +70,17 @@ export const roleLabel: Record<ColonyRole, string> = {
   member: "一般",
 };
 export const roleOrder: ColonyRole[] = ["president", "manager", "chief", "member"];
-export const sweetSizeLabel = ["かけら", "角砂糖", "包みキャンディー", "板チョコ"];
+// Tasks.ColonySize の順。domain/colony.py の SWEET_LABELS と同じ（板チョコより大きい4つは社長だけが置く）。
+export const sweetSizeLabel = [
+  "かけら",
+  "角砂糖",
+  "包みキャンディー",
+  "板チョコ",
+  "ロールケーキ",
+  "ホールケーキ",
+  "スイカ",
+  "お菓子の家",
+];
 
 export function roomWidth(memberCount: number) {
   return Math.max(220, Math.min(420, 180 + memberCount * 22));

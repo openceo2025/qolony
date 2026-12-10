@@ -82,8 +82,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return payload as T;
 }
 
+/** タスク一覧の差分（/api/tasks/delta）。full のときは tasks が全件。 */
+export interface TaskDelta {
+  key: string;
+  version: number;
+  full: boolean;
+  tasks: Task[];
+  deleted: string[];
+}
+
+/** 変更の知らせの流れ（Server-Sent Events）。画面1つにつき1本だけ開く。 */
+export const CHANGES_STREAM_URL = "/api/changes/stream";
+
 export const api = {
   health: () => request<{ status: string; database?: string }>("/api/health"),
+  taskDelta: (cursor: { key: string; since: number } | null, force = false) => {
+    const params = new URLSearchParams();
+    if (cursor) {
+      params.set("key", cursor.key);
+      params.set("since", String(cursor.since));
+    }
+    if (force) params.set("force", "true");
+    const query = params.toString();
+    return request<TaskDelta>(`/api/tasks/delta${query ? `?${query}` : ""}`);
+  },
   databases: () => request<DatabaseList>("/api/databases"),
   useDatabase: (name: string, password: string) =>
     request<{ Current: string; IsPrimary: boolean }>("/api/databases/use", {
@@ -216,6 +238,12 @@ export const api = {
         to_sweet_id: toSweetId,
       }),
     }),
+  /** お菓子（またはかけら）を下のかけらごと消す。消してよいかの最終判断はサーバー（ColonyService.delete_sweet）。 */
+  colonyDeleteSweet: (userId: string, taskId: string) =>
+    request<{ status: string; deleted: string[]; parent_task_id: string | null }>(
+      `/api/colony/sweets/${encodeURIComponent(taskId)}/delete`,
+      { method: "POST", body: JSON.stringify({ user_id: userId }) },
+    ),
   colonyAssign: (userId: string, taskId: string, assigneeUserId: string, expectedRevision?: string) =>
     request<TaskMutationResult>(`/api/colony/tasks/${encodeURIComponent(taskId)}/assign`, {
       method: "POST",

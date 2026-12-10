@@ -158,10 +158,26 @@ export function paceGap(pace: Pace) {
  * 種類ごとにいつも同じ。割っても欠けても外形は変えない（2026-11-28: 割る前のお菓子が小さすぎた）。
  */
 export function sweetSize(plan: Pick<SweetPlan, "kind">) {
-  if (plan.kind === "crumb") return 22;
-  if (plan.kind === "chocolate") return 84;
-  if (plan.kind === "bonbon") return 52;
-  return 30;
+  return sizeByKind[plan.kind] ?? 30;
+}
+const sizeByKind: Record<SweetKind, number> = {
+  crumb: 22,
+  sugar: 30,
+  bonbon: 52,
+  chocolate: 84,
+  // 板チョコより大きい4つ。エリアの最小の広さ（300×260）に収まる大きさまで。
+  rollcake: 90,
+  wholecake: 100,
+  watermelon: 110,
+  candyhouse: 120,
+};
+
+/**
+ * お菓子の中心をエリアの縁から離す幅。描いたお菓子が枠からはみ出さない広さで、ここより内側へは
+ * エリアを縮められない（contents）。置く・動かすときも同じ幅で枠の内側へ寄せる。
+ */
+export function sweetEdgeGap(size: number) {
+  return Math.max(EDGE_GAP, size + 8);
 }
 
 /** 板チョコ1枚の大きさ（傾ける前）。割っても欠けても外形は変えない。 */
@@ -202,7 +218,7 @@ function toFood(plan: SweetPlan, point: Point, byId: Map<string, Task>, planned?
     name: clean(root.Name),
     ...point,
     kind: plan.kind,
-    weight: plan.kind === "chocolate" ? 5 : plan.kind === "bonbon" ? 3 : plan.kind === "sugar" ? 2 : 1,
+    weight: [1, 2, 3, 5, 6, 8, 10, 12][kindBySize.indexOf(plan.kind)] ?? 1,
     due: Number.isFinite(date) ? date : Infinity,
     // お菓子そのものは引っ張らない。アリの動きは crew で描く。
     since: null,
@@ -419,7 +435,7 @@ export function buildProjectColony(
       areaSweets.push({ id: plan.root.Id, ...point, done: plan.finished, placed: !!placements[plan.root.Id] });
       if (!plan.finished) {
         // 描いたお菓子が枠からはみ出さない広さ。ここより内側へはエリアを縮められない。
-        const r = Math.max(EDGE_GAP, (food.size ?? 30) + 8);
+        const r = sweetEdgeGap(food.size ?? 30);
         const own = { x: point.x - r, y: point.y - r, w: r * 2, h: r * 2 };
         contents = contents
           ? {
@@ -436,11 +452,13 @@ export function buildProjectColony(
       leaves += plan.bits.leaves;
       active += plan.bits.active;
       done += plan.bits.done;
-      const size = food.size!;
-      const ring = (who: string[], mode: CrewAnt["mode"], cap: number, radius: number, start: number) =>
-        who.slice(0, cap).forEach((owner, k) => {
-          const angle = start + (k / Math.max(1, Math.min(cap, who.length))) * Math.PI * 2 + jitter * 3;
-          const at = { x: point.x + Math.cos(angle) * radius * 1.25, y: point.y + Math.sin(angle) * radius * 0.55 + 4 };
+      // アリはお菓子の横と手前に立つ（期日の札とチームの紋章が重ならないように。standSpots）。
+      // 左右どちらから埋めるかはお菓子ごとに変え、どれも同じ並びに見えないようにする。
+      const stand = standSpots(plan.kind);
+      const flip = jitter < 0.5 ? 1 : -1;
+      const ring = (who: string[], mode: CrewAnt["mode"], cap: number, spots: Point[]) =>
+        who.slice(0, Math.min(cap, spots.length)).forEach((owner, k) => {
+          const at = { x: point.x + spots[k].x * flip, y: point.y + spots[k].y };
           crew.push({
             id: mode + ":" + plan.root.Id + ":" + owner,
             owner,
@@ -452,9 +470,9 @@ export function buildProjectColony(
           });
           if (!firstSeen.has(owner)) firstSeen.set(owner, at);
         });
-      ring(plan.eaters, "eat", crewCap.eat, size * 0.82, 0.3);
-      ring(plan.waiters, "wait", crewCap.wait, size * 1.15, 1.9);
-      if (!plan.finished) ring(plan.carriers, "carry", crewCap.carry, size * 0.9, 4.2);
+      ring(plan.eaters, "eat", crewCap.eat, stand.eat);
+      ring(plan.waiters, "wait", crewCap.wait, stand.wait);
+      if (!plan.finished) ring(plan.carriers, "carry", crewCap.carry, stand.carry);
     });
     const root = district.root;
     marks.push({
@@ -603,12 +621,23 @@ export function draftFood(id: string, size: number, point: Point, name: string):
 // タスクツリーを「お菓子」にまとめる純粋関数（2026-11-22 決定のルール）。
 // - かけら = 分解しない1つの仕事、角砂糖（規模 小）= 1階層、包みキャンディー（中）= 2階層、板チョコ（大）= 3階層。
 //   種類は深さで決まる。巣の外で置いたお菓子は、置いたときの大きさ（ColonySize）より小さくは見せない。
+// - 板チョコより大きい4つ（2026-12-10 社長要望）: ロールケーキ（1本）→ ホールケーキ → スイカ（大玉）→ お菓子の家。
+//   板チョコより太い1本、まるいケーキまるごと、それより大きな果物、最後は家そのもの、と順に大きくなる。
+//   手持ちから置いたときだけ出る（深さからは板チョコまで）。割れる深さは板チョコと同じ 3 階層。
 // - 区画（エリア）= 一番上のタスク。エリアそのものはお菓子にせず、その下の仕事をお菓子にする（2026-11-26）。
 // - 1階層あたりの分割は最大 10。
 // - 見た目は「階層と個数がなんとなく合っている」程度にとどめる。仕事の中身や工数の比はこの画面で表さない。
 // - 末端の状態だけを見る。完了・中止 = 運び去られて欠ける、着手 = アリが食べている。
 
-export type SweetKind = "crumb" | "sugar" | "bonbon" | "chocolate";
+export type SweetKind =
+  | "crumb"
+  | "sugar"
+  | "bonbon"
+  | "chocolate"
+  | "rollcake"
+  | "wholecake"
+  | "watermelon"
+  | "candyhouse";
 export type BitState = "open" | "active" | "done";
 
 export const sweetRules: Record<SweetKind, { label: string; scale: string; levels: number }> = {
@@ -616,11 +645,119 @@ export const sweetRules: Record<SweetKind, { label: string; scale: string; level
   sugar: { label: "角砂糖", scale: "小", levels: 1 },
   bonbon: { label: "包みキャンディー", scale: "中", levels: 2 },
   chocolate: { label: "板チョコ", scale: "大", levels: 3 },
+  rollcake: { label: "ロールケーキ", scale: "特大", levels: 3 },
+  wholecake: { label: "ホールケーキ", scale: "1週間", levels: 3 },
+  watermelon: { label: "スイカ", scale: "2週間", levels: 3 },
+  candyhouse: { label: "お菓子の家", scale: "1か月", levels: 3 },
 };
 export const maxSplit = 10;
 /** 1つの房（チョコなら列、キャンディーなら扇）に描くかけらの上限。超えた分はまとめて1つに描く。 */
-const cellCap: Record<SweetKind, number> = { crumb: 1, sugar: 1, bonbon: 4, chocolate: 9 };
-const kindBySize: SweetKind[] = ["crumb", "sugar", "bonbon", "chocolate"];
+const cellCap: Record<SweetKind, number> = {
+  crumb: 1,
+  sugar: 1,
+  bonbon: 4,
+  chocolate: 9,
+  rollcake: 6,
+  wholecake: 6,
+  watermelon: 6,
+  candyhouse: 6,
+};
+/** 手持ちの大きさ（Tasks.ColonySize = 0〜7）の順。サーバーの domain/colony.SWEET_LABELS と同じ並び。 */
+export const kindBySize: SweetKind[] = [
+  "crumb",
+  "sugar",
+  "bonbon",
+  "chocolate",
+  "rollcake",
+  "wholecake",
+  "watermelon",
+  "candyhouse",
+];
+
+/**
+ * お菓子の絵の寸法（お菓子の中心からの距離）。sweetArt.ts の絵と scene.ts の札に合わせる。
+ * half = 横幅の半分、ground = 手前の地面（アリが立つ高さ）、lift = 期日の札の高さ、name = 名前を書く高さ。
+ */
+export const sweetFrame: Record<SweetKind, { half: number; ground: number; lift: number; name: number }> = {
+  crumb: { half: 18, ground: 8, lift: -54, name: 29 },
+  sugar: { half: 25, ground: 10, lift: -54, name: 29 },
+  bonbon: { half: 58, ground: 16, lift: -60, name: 40 },
+  chocolate: { half: 80, ground: 22, lift: -82, name: 56 },
+  rollcake: { half: 96, ground: 30, lift: -90, name: 58 },
+  wholecake: { half: 100, ground: 40, lift: -100, name: 68 },
+  watermelon: { half: 112, ground: 46, lift: -110, name: 72 },
+  candyhouse: { half: 114, ground: 68, lift: -136, name: 88 },
+};
+
+/** 紋章（scene.ts の badges。アリの頭上 50）が札にかからない横幅。札（"!  残り12時間" まで）の半分 + 紋章3つ分。 */
+const BADGE_CLEAR_X = 56;
+/** アリの足元から紋章の上端まで（scene.ts の badges と同じ高さ + 紋章の半径）。 */
+const BADGE_TOP = 55;
+
+/**
+ * お菓子のまわりでアリが立つ場所（お菓子の中心からの差）。eat = 食べている、wait = 待っている、carry = 運び出す前。
+ * 寄ると、アリの頭上に所属チームの紋章が出る。紋章が期日の札（残り○日）にかからないよう、
+ * アリはお菓子の横と手前にだけ立たせ、札の真下に立つアリは紋章が札より下に来るまで手前へ出す（2026-12-10 社長指摘）。
+ */
+export function standSpots(kind: SweetKind) {
+  const f = sweetFrame[kind];
+  const below = f.lift + 11 + 4 + BADGE_TOP; // 札の下端（進み具合の棒まで）より下に紋章を置ける足元の高さ
+  const clear = (p: Point): Point => (Math.abs(p.x) < BADGE_CLEAR_X ? { x: p.x, y: Math.max(p.y, below) } : p);
+  const side = f.half * 0.9 + 10;
+  const eat = [
+    { x: side, y: f.ground - 6 },
+    { x: -side, y: f.ground - 6 },
+    { x: 0, y: f.ground + 14 },
+  ].map(clear);
+  // 3匹目（手前）が左右のアリと重なるなら、さらに手前へ出す。
+  if (Math.abs(eat[0].x) < 44 && Math.abs(eat[2].y - eat[0].y) < 24) eat[2] = { x: 0, y: eat[0].y + 26 };
+  const wait = [
+    { x: side + 46, y: f.ground + 4 },
+    { x: -(side + 46), y: f.ground + 4 },
+  ].map(clear);
+  const carry = [
+    { x: side + 22, y: f.ground - 14 },
+    { x: -(side + 22), y: f.ground - 14 },
+  ].map(clear);
+  return { eat, wait, carry };
+}
+
+/** お菓子の区画（ケーキの切り分け・スイカの輪切り・お菓子の家の壁と屋根）1つ分。 */
+export interface SweetRegion {
+  state: BitState;
+  /** 1階層目の子の番号。子が変わる所に割れ目を入れる。 */
+  group: number;
+  /** そのかけらが受け持つ最後の区画（食べているときは、ここにかじった跡を描く）。 */
+  last: boolean;
+}
+
+/**
+ * 大きなお菓子を区画に分け、かけら（末端）へ割り当てる。板チョコの升（chocolateSquares）と同じ考え方。
+ * かけらが base 個以下なら base 個の区画を前から順に同じくらいずつ受け持つ。base を超えたら1かけら1区画、
+ * max を超えたら隣どうしをまとめる（squash と同じ決まり: 全部済み → 欠け、どれか着手 → 着手）。
+ */
+export function sweetRegions(groups: BitState[][], base: number, max: number): SweetRegion[] {
+  const cells = groups.flatMap((group, g) => group.map((state) => ({ group: g, state })));
+  if (!cells.length) cells.push({ group: 0, state: "open" });
+  if (cells.length > max) {
+    return Array.from({ length: max }, (_, i) => {
+      const part = cells.slice(Math.floor((i * cells.length) / max), Math.floor(((i + 1) * cells.length) / max));
+      const state: BitState = part.every((c) => c.state === "done")
+        ? "done"
+        : part.some((c) => c.state === "active")
+          ? "active"
+          : "open";
+      return { state, group: part[0].group, last: true };
+    });
+  }
+  const total = Math.max(base, cells.length);
+  const regions: SweetRegion[] = [];
+  cells.forEach((cell, i) => {
+    const count = Math.floor(total / cells.length) + (i < total % cells.length ? 1 : 0);
+    for (let k = 0; k < count; k++) regions.push({ state: cell.state, group: cell.group, last: k === count - 1 });
+  });
+  return regions;
+}
 
 export interface SweetBits {
   /** 1階層目の子ごとの、描くかけらの状態。角砂糖は子1つ = かけら1つ。 */
@@ -662,8 +799,9 @@ export function compareWbs(a: Task, b: Task): number {
 }
 
 export function kindForHeight(height: number, placedSize?: number | null): SweetKind {
+  // 深さから決まるのは板チョコ（3）まで。それより大きいお菓子は手持ちから置いたときだけ（ColonySize 4〜7）。
   const fromHeight = Math.max(0, Math.min(3, height));
-  const placed = placedSize == null ? 0 : Math.max(0, Math.min(3, placedSize));
+  const placed = placedSize == null ? 0 : Math.max(0, Math.min(kindBySize.length - 1, Math.round(placedSize)));
   return kindBySize[Math.max(fromHeight, placed)];
 }
 

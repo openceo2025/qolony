@@ -3,6 +3,7 @@
 2026-11-26 社長決定:
 - 役職は 社長・課長・係長・一般 の4段。上の役職は下の役職の権限を全部持つ。
 - 置けるエサの規模: 一般=かけら1つ（分解しない仕事）、係長=角砂糖、課長=包みキャンディー、社長=板チョコ。
+  2026-12-10: 板チョコより大きい4つ（ロールケーキ・ホールケーキ・スイカ・お菓子の家）を足した。置けるのは社長だけ。
 - 社長はチョーク（方針）を書く。方針は見えるだけで、何にも効かせてはいけない。
 - 課長はチーム編成（部屋を掘る・所属を決める）。範囲は自分が主の部屋から下。
 - 係長は采配（誰が何をやるか）。一般は自分で引き受けるだけ。
@@ -21,9 +22,20 @@ ROLE_LABELS: dict[str, str] = {
     "chief": "係長",
     "member": "一般",
 }
-# お菓子の大きさ（分解できる階層の数）。0 = かけら、1 = 角砂糖、2 = 包みキャンディー、3 = 板チョコ。
-SWEET_SIZES: tuple[int, ...] = (0, 1, 2, 3)
-SWEET_LABELS: dict[int, str] = {0: "かけら", 1: "角砂糖", 2: "包みキャンディー", 3: "板チョコ"}
+# お菓子の大きさ（Tasks.ColonySize）。0 = かけら、1 = 角砂糖、2 = 包みキャンディー、3 = 板チョコ（ここまでは分解できる階層の数）。
+# 4〜7 は板チョコより大きいお菓子（2026-12-10 社長要望。既定の見積 16 / 40 / 80 / 160MH）。割れる深さは板チョコと同じ。
+# frontend/src/colony/liveModel.ts の kindBySize と同じ並び。
+SWEET_SIZES: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7)
+SWEET_LABELS: dict[int, str] = {
+    0: "かけら",
+    1: "角砂糖",
+    2: "包みキャンディー",
+    3: "板チョコ",
+    4: "ロールケーキ",
+    5: "ホールケーキ",
+    6: "スイカ",
+    7: "お菓子の家",
+}
 LEADER_ROLES: frozenset[str] = frozenset({"manager", "chief"})
 EMBLEMS: tuple[str, ...] = ("leaf", "acorn", "flower", "mushroom", "drop", "star", "shell", "clover")
 
@@ -42,7 +54,12 @@ def role_rank(role: str | None) -> int:
 
 
 def max_sweet_size(role: str | None) -> int:
-    """その役職が置けるいちばん大きなお菓子。役職の段がそのまま大きさの上限になる。"""
+    """その役職が置けるいちばん大きなお菓子。役職の段がそのまま大きさの上限になる。
+
+    社長は板チョコより大きいお菓子（4〜7）も置ける。
+    """
+    if normalize_role(role) == "president":
+        return SWEET_SIZES[-1]
     return role_rank(role)
 
 
@@ -321,6 +338,41 @@ def pieces_to_release(pieces: list[Piece], *, member_id: str) -> tuple[list[Piec
     if not movable:
         return [], len(mine), "locked"
     return movable, len(mine) - len(movable), None
+
+
+# ---- お菓子を消す（2026-12-10 社長要望: 置いたけれどやっぱり要らないとき） ----
+# 消すのは「まだ何も起きていない」お菓子だけ。着手・完了・実績・タイマーの記録があるもの、iQUAVIS とつながるものは
+# 消さずに中止にしてもらう（記録や成果・iQUAVIS 側の行と食い違わないように）。消すとそのお菓子のかけらも全部消える。
+
+
+@dataclass(frozen=True)
+class DeletionItem:
+    """消そうとしているお菓子（とその下のかけら）の1つ。"""
+
+    Name: str
+    Status: str
+    ActualMinutes: int = 0
+    Linked: bool = False  # iQUAVIS とつながっている
+    Records: bool = False  # タイマー・実績の記録がある
+    Timing: bool = False  # いまタイマーで計っている
+
+
+def can_delete_sweet(role: str | None, *, actor_id: str, creator_ids: Iterable[str | None]) -> bool:
+    """お菓子を消せるのは、それを置いた（割った）本人と、エリアを編集できる課長以上。"""
+    return role_rank(role) >= role_rank("manager") or actor_id in {c for c in creator_ids if c}
+
+
+def deletion_problem(label: str, items: list[DeletionItem]) -> str | None:
+    """消せない理由。消せるなら None。label は「」でくくったお菓子の名前。"""
+    if any(item.Linked for item in items):
+        return f"{label}は iQUAVIS とつながっているので消せません。やめるときは中止にしてください"
+    if any(item.Timing for item in items):
+        return f"{label}はタイマーで計っている仕事があるので消せません。タイマーを止めてから中止にしてください"
+    if any(item.Status == "Completion" for item in items):
+        return f"{label}には完了した仕事があるので消せません（成果として残します）。やめるときは中止にしてください"
+    if any(item.Status == "DuringStart" or item.ActualMinutes > 0 or item.Records for item in items):
+        return f"{label}には着手した・実績のある仕事があるので消せません。やめるときは中止にしてください"
+    return None
 
 
 def is_ancestor(team_id: str, maybe_descendant_id: str | None, teams: Iterable[TeamNode]) -> bool:

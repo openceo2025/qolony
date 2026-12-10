@@ -1715,3 +1715,44 @@ class TmsRepository:
             if task is None:
                 raise ValueError("task not found")
             task.ColonySize = size
+
+    def task_ids_with_work_records(self, task_ids: list[str]) -> set[str]:
+        """タイマー・実績の記録（TimerSessions / RawWorklogs / DailyTaskActuals）があるタスク。"""
+        found: set[str] = set()
+        if not task_ids:
+            return found
+        with self._session() as session:
+            for offset in range(0, len(task_ids), 900):
+                chunk = task_ids[offset : offset + 900]
+                for model in (TimerSession, RawWorklog, DailyTaskActual):
+                    found.update(
+                        session.scalars(select(model.TaskId).where(model.TaskId.in_(chunk)).distinct()).all()
+                    )
+        return found
+
+    def delete_tasks(self, task_ids: list[str]) -> int:
+        """タスクと、タスクにぶら下がる行を1つのトランザクションで消す。
+
+        SQLite の外部キーは有効にしていない（PRAGMA foreign_keys を付けていない）ので、
+        ON DELETE CASCADE / SET NULL に頼らず、ここで順に片付ける。
+        タイマー・実績の記録があるタスクは呼び出し側で断っている。記録はここでは消さない（残っていれば止める）。
+        """
+        if not task_ids:
+            return 0
+        deleted = 0
+        with self._session() as session:
+            for offset in range(0, len(task_ids), 900):
+                chunk = task_ids[offset : offset + 900]
+                for model in (TimerSession, RawWorklog, DailyTaskActual):
+                    if session.scalar(select(func.count()).select_from(model).where(model.TaskId.in_(chunk))):
+                        raise ValueError("task has work records")
+            for offset in range(0, len(task_ids), 900):
+                chunk = task_ids[offset : offset + 900]
+                for model in (ColonyPlacement, DailyProgressSnapshot, IQuavisTaskBaseline, IQuavisSyncJob):
+                    session.query(model).filter(model.TaskId.in_(chunk)).delete(synchronize_session=False)
+                # ほかのタスクの「防いだ手戻り」の参照は外す（タスクは残す）。
+                session.query(Task).filter(Task.PreventedByTaskId.in_(chunk)).update(
+                    {Task.PreventedByTaskId: None}, synchronize_session=False
+                )
+                deleted += session.query(Task).filter(Task.Id.in_(chunk)).delete(synchronize_session=False)
+        return deleted

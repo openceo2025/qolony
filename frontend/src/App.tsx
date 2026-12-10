@@ -36,6 +36,8 @@ import {
   type TaskEditConflict,
 } from "./lib/taskEditConflict";
 import { qk } from "./lib/queryKeys";
+import { queriesForTopics, TaskMirror, workDelay, type Topic } from "./lib/changeFeed";
+import { useChangeFeed } from "./lib/useChangeFeed";
 import { taskOrderRevision } from "./lib/taskOrderRevision";
 import {
   enqueueTaskMutation,
@@ -164,44 +166,51 @@ export default function App(): JSX.Element {
     setStatus,
   } = useUiStore();
 
-  const healthQuery = useQuery({
-    queryKey: qk.health,
-    queryFn: api.health,
-    refetchInterval: 10_000,
-    refetchIntervalInBackground: true,
-    retry: false,
-  });
+  /*
+   * データが変わったときだけ読み直す（lib/changeFeed.ts、2026-12-10 社長要望）。
+   * 以前はヘルス 10 秒・同期の状態 5 秒・競合 5 秒・巣の外のタスク全件 15 秒・本日の集計 5 秒ごとに問い合わせていた。
+   * 今はサーバーからの知らせ（変わったデータの種類）を受けて、その種類のデータだけ読み直す。
+   * 開いていないタブのデータは「古い」印が付くだけで、そのタブを開いたときに1回だけ読む。
+   */
+  const workRefreshAtRef = useRef<number | null>(null);
+  const workTimerRef = useRef<number | null>(null);
+  const refreshTopics = (topics: Topic[]) => {
+    const invalidate = (keys: string[]) => {
+      for (const key of keys) void queryClient.invalidateQueries({ queryKey: [key] });
+    };
+    // 他人のタイマー操作（"work"）は頻繁なので、業務時間の集計は30秒に1回までにまとめる（自分の操作はその場で読み直している）。
+    const hasWork = topics.includes("work");
+    const workNow = hasWork && workTimerRef.current === null && workDelay(workRefreshAtRef.current, Date.now()) === 0;
+    const batch = topics.filter((topic) => topic !== "work" || workNow);
+    if (workNow) workRefreshAtRef.current = Date.now();
+    if (batch.length > 0) {
+      // 何百台が同じ瞬間に読みに来ないよう、少しばらす。
+      window.setTimeout(() => invalidate(queriesForTopics(batch)), Math.random() * 600);
+    }
+    if (hasWork && !workNow && workTimerRef.current === null) {
+      workTimerRef.current = window.setTimeout(() => {
+        workTimerRef.current = null;
+        workRefreshAtRef.current = Date.now();
+        invalidate(queriesForTopics(["work"]));
+      }, workDelay(workRefreshAtRef.current, Date.now()) + Math.random() * 600);
+    }
+  };
+  // 別の PC で使う DB が切り替わったら、この画面も読み直す（利用者やタスクの ID が DB ごとに違うため）。
+  const changeFeed = useChangeFeed({ onTopics: refreshTopics, onDatabase: () => reloadForDatabase() });
+  useEffect(
+    () => () => {
+      if (workTimerRef.current !== null) window.clearTimeout(workTimerRef.current);
+    },
+    []
+  );
 
   const metaQuery = useQuery({ queryKey: qk.meta, queryFn: api.meta });
   const [databasePanelOpen, setDatabasePanelOpen] = useState(false);
-  // 別の PC で使う DB が切り替わったら、この画面も読み直す（利用者やタスクの ID が DB ごとに違うため）。
-  const seenDatabase = useRef<string | null>(null);
-  useEffect(() => {
-    const name = healthQuery.data?.database;
-    if (!name) return;
-    if (seenDatabase.current === null) seenDatabase.current = name;
-    else if (name !== seenDatabase.current) reloadForDatabase();
-  }, [healthQuery.data?.database]);
-  const syncStatusQuery = useQuery({
-    queryKey: qk.syncStatus,
-    queryFn: api.syncStatus,
-    refetchInterval: 5000,
-    refetchIntervalInBackground: true,
-  });
-  const iquavisConflictsQuery = useQuery({
-    queryKey: qk.iquavisConflicts,
-    queryFn: api.iquavisConflicts,
-    refetchInterval: 5000,
-    refetchIntervalInBackground: true,
-  });
+  const syncStatusQuery = useQuery({ queryKey: qk.syncStatus, queryFn: api.syncStatus });
+  const iquavisConflictsQuery = useQuery({ queryKey: qk.iquavisConflicts, queryFn: api.iquavisConflicts });
   // selectで被せると、再取得の結果がキャッシュへ入った後でも保存中の変更が生き残る。
   const selectTasksWithOverlay = useCallback(
     (data: Task[]) => applyPendingTaskOverlay(data, pendingTaskOverlayRef.current, "all") ?? data,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pendingTaskOverlayVersion]
-  );
-  const selectMyTasksWithOverlay = useCallback(
-    (data: Task[]) => applyPendingTaskOverlay(data, pendingTaskOverlayRef.current, "my") ?? data,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pendingTaskOverlayVersion]
   );
@@ -217,11 +226,12 @@ export default function App(): JSX.Element {
     [pendingTaskOverlayVersion, queryClient]
   );
 
+  // タスク一覧は前回からの差分だけ受け取る。写しは画面のキャッシュ（楽観更新で書き換わる）とは別に持つ。
+  const taskMirror = useMemo(() => new TaskMirror(), []);
   const tasksQuery = useQuery({
     queryKey: qk.tasks,
-    queryFn: api.tasks,
+    queryFn: async () => taskMirror.apply(await api.taskDelta(taskMirror.cursor(), taskMirror.takeForce())),
     select: selectTasksWithOverlay,
-    refetchInterval: currentTab === "colony" ? 15_000 : false,
   });
   const memberDateRange = useMemo(() => {
     const from = currentSunday();
@@ -229,51 +239,54 @@ export default function App(): JSX.Element {
     to.setDate(from.getDate() + 13);
     return { from: formatLocalDate(from), to: formatLocalDate(to) };
   }, []);
+  // ここから下は、使うタブを開いているときだけ読む。
   const membersQuery = useQuery({
     queryKey: qk.members(memberDateRange.from, memberDateRange.to),
     queryFn: () => api.members(memberDateRange.from, memberDateRange.to),
-  });
-
-  const myTasksQuery = useQuery({
-    queryKey: qk.myTasks(selectedUserId),
-    queryFn: () => api.myTasks(selectedUserId),
-    enabled: selectedUserId.length > 0,
-    select: selectMyTasksWithOverlay,
+    enabled: currentTab === "colony" || currentTab === "members",
   });
 
   const todayTasksQuery = useQuery({
     queryKey: qk.todayTasks(selectedUserId),
     queryFn: () => api.todayTasks(selectedUserId),
-    enabled: selectedUserId.length > 0,
+    enabled: selectedUserId.length > 0 && currentTab === "today",
     select: selectTodayTasksWithOverlay,
   });
 
+  // 使うのは巣の外（計測中のタイマー）だけ。Today のタイマーは画面の中で数えている。
   const todaySummaryQuery = useQuery({
     queryKey: qk.todaySummary(selectedUserId),
     queryFn: () => api.todaySummary(selectedUserId),
-    enabled: selectedUserId.length > 0,
-    refetchInterval: currentTab === "today" ? 5000 : false,
+    enabled: selectedUserId.length > 0 && currentTab === "colony",
   });
 
   const progressQuery = useQuery({
     queryKey: qk.taskProgress(selectedTaskId),
     queryFn: () => api.taskProgress(selectedTaskId ?? ""),
-    enabled: Boolean(selectedTaskId),
+    enabled: Boolean(selectedTaskId) && currentTab === "progress",
   });
 
   const rankingsQuery = useQuery({
     queryKey: qk.rankings(selectedUserId, rankingYearMonth, rankingPeriodMonths),
     queryFn: () => api.rankings(selectedUserId, rankingYearMonth, rankingPeriodMonths),
-    enabled: selectedUserId.length > 0,
+    enabled: selectedUserId.length > 0 && currentTab === "ranking",
   });
   const rankingHistoryQuery = useQuery({
     queryKey: qk.rankingHistory(selectedUserId, rankingYearMonth, rankingPeriodMonths),
     queryFn: () => api.rankingHistory(selectedUserId, rankingYearMonth, rankingPeriodMonths),
-    enabled: selectedUserId.length > 0,
+    enabled: selectedUserId.length > 0 && currentTab === "ranking",
   });
 
-  const infeasibilityQuery = useQuery({ queryKey: qk.infeasibility, queryFn: api.infeasibility });
-  const reworkTasksQuery = useQuery({ queryKey: qk.reworkTasks, queryFn: api.reworkTasks });
+  const infeasibilityQuery = useQuery({
+    queryKey: qk.infeasibility,
+    queryFn: api.infeasibility,
+    enabled: currentTab === "admin",
+  });
+  const reworkTasksQuery = useQuery({
+    queryKey: qk.reworkTasks,
+    queryFn: api.reworkTasks,
+    enabled: currentTab === "admin",
+  });
   const i18n = useMemo(() => createTranslator(metaQuery.data?.ui), [metaQuery.data?.ui]);
   const t = i18n.t;
   const splitExecuteSuccessMessage = i18n.language === "ja" ? "分割を実行しました" : "Split executed";
@@ -323,7 +336,6 @@ export default function App(): JSX.Element {
       iquavisConflictsQuery.error ??
       membersQuery.error ??
       tasksQuery.error ??
-      myTasksQuery.error ??
       todayTasksQuery.error ??
       todaySummaryQuery.error ??
       progressQuery.error ??
@@ -338,7 +350,6 @@ export default function App(): JSX.Element {
     iquavisConflictsQuery.error,
     metaQuery.error,
     membersQuery.error,
-    myTasksQuery.error,
     progressQuery.error,
     rankingHistoryQuery.error,
     rankingsQuery.error,
@@ -1815,7 +1826,11 @@ export default function App(): JSX.Element {
             onSaveDue={saveTaskDueDate}
             onRename={saveTaskName}
             onCreate={createColonyTask}
-            onRefresh={() => void invalidateAll()}
+            onRefresh={() => {
+              // 「更新」はサーバーにも組み立て直させる（知らせの届かなかった変更も拾い、ほかの画面へも知らせる）。
+              taskMirror.forceNext = true;
+              void invalidateAll();
+            }}
           />
         </Suspense>
       );
@@ -2068,7 +2083,7 @@ export default function App(): JSX.Element {
   };
 
   const loading = metaQuery.isLoading || tasksQuery.isLoading || membersQuery.isLoading;
-  const isServerDown = healthQuery.isError;
+  const isServerDown = changeFeed.serverDown;
 
   return (
     <I18nProvider value={i18n}>

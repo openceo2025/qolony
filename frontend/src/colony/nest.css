@@ -107,6 +107,72 @@
 .colony .slot canvas {
   pointer-events: none;
 }
+/* 手持ちのお菓子（8種類）。欄の幅は4つ分のまま、左右に送る（2026-12-10 社長要望）。 */
+.colony .tray {
+  --slot-w: 62px;
+  --slot-gap: 6px;
+  position: relative;
+  flex: none;
+  width: calc(var(--tray-shown) * var(--slot-w) + (var(--tray-shown) - 1) * var(--slot-gap));
+}
+.colony .tray-track {
+  display: flex;
+  gap: var(--slot-gap);
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  /* 欄を持ち上げる（hover）分の余白。横に送るために overflow を付けると、上下もはみ出せなくなる。 */
+  padding-top: 5px;
+  margin-top: -5px;
+}
+.colony .tray-track::-webkit-scrollbar {
+  display: none;
+}
+.colony .tray-track .slot {
+  flex: 0 0 var(--slot-w);
+  scroll-snap-align: start;
+}
+.colony .tray-arrow {
+  position: absolute;
+  top: calc(50% + 2px);
+  transform: translateY(-50%);
+  z-index: 1;
+  width: 22px;
+  height: 40px;
+  padding: 0;
+  border: 2px solid #8a5b33;
+  border-radius: 9px;
+  background: #fff4dcee;
+  color: #6b3f22;
+  font-size: 22px;
+  font-weight: 900;
+  line-height: 1;
+  box-shadow: 0 2px 0 #2b1a0e55;
+  cursor: pointer;
+}
+.colony .tray-arrow:hover {
+  background: #ffffff;
+}
+.colony .tray-arrow.left {
+  left: -9px;
+}
+.colony .tray-arrow.right {
+  right: -9px;
+}
+/* 長い名前（キャンディー・ロールケーキ）は字を詰めて欄の幅に収める。 */
+.colony .tray-track .slot small {
+  max-width: 100%;
+  overflow: hidden;
+}
+.colony .slot small.long {
+  font-size: 9px;
+  letter-spacing: -0.6px;
+}
+.colony .slot small.longer {
+  font-size: 8.5px;
+  letter-spacing: -0.9px;
+}
 /* 手持ちのお菓子の見積の初期値。鍵（右上）と重ならないよう左上に置く。 */
 .colony .slot .slot-mh {
   position: absolute;
@@ -450,6 +516,15 @@
 }
 .colony .floating-form {
   transform: translate(-50%, 14px);
+}
+/* お菓子を消す前の「消しますか？」。お菓子の吹き出し（ground-bubble）より手前に出す。 */
+.colony .floating-form.delete-confirm {
+  z-index: 7;
+}
+.colony .floating-form.delete-confirm small {
+  color: #7a5a46;
+  font-size: 11px;
+  line-height: 1.5;
 }
 .colony .center-card {
   left: 50%;
@@ -833,6 +908,10 @@
   .colony .slot {
     width: 50px;
     height: 58px;
+  }
+  .colony .tray {
+    --slot-w: 50px;
+    --slot-gap: 3px;
   }
   .colony .hotbar-label {
     display: none;

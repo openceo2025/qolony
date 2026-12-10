@@ -36,6 +36,11 @@ const iconNames: Record<Kind, string> = {
   chocolate: "▦",
   lollipop: "◎",
   crumb: "▪",
+  // 板チョコより大きいお菓子は実タスクの地図だけに出る（PoC の置き場には無い）。
+  rollcake: "▬",
+  wholecake: "◉",
+  watermelon: "◒",
+  candyhouse: "⌂",
 };
 function ToolButton({
   icon,

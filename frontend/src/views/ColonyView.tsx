@@ -5,7 +5,17 @@ import { api } from "../api/client";
 import { Icon } from "../colony/Icon";
 import { candy } from "../colony/art";
 import { areaProblem, clampInto } from "../colony/groundEdit";
-import { buildProjectColony, colonyCanEdit, draftFood, planSplit, type SweetKind } from "../colony/liveModel";
+import {
+  buildProjectColony,
+  colonyCanEdit,
+  draftFood,
+  kindBySize,
+  planSplit,
+  sweetEdgeGap,
+  sweetSize,
+  type SweetKind,
+} from "../colony/liveModel";
+import { drawSweetIcon } from "../colony/sweetArt";
 import {
   ANT_REFUSAL,
   antMoveText,
@@ -16,6 +26,7 @@ import {
   type AntMove,
   type CrewContext,
 } from "../colony/crewRules";
+import { deleteRefusal, subtreeOf } from "../colony/sweetDelete";
 import { nest, positionAt } from "../colony/model";
 import type { Box, Kind, Mark, Point, WorldEvent } from "../colony/model";
 import { ROOT_ROOM, NURSERY_ROOM, STORAGE_ROOM, canDigBelow, canEditRoom, layoutNest, roleLabel, sweetSizeLabel } from "../colony/nestModel";
@@ -79,9 +90,18 @@ const statusName: Record<string, string> = {
   NotStart: "未着手",
   DuringStart: "進行中",
 };
-const sizeKinds: Kind[] = ["crumb", "sugar", "bonbon", "chocolate"];
-const sizeMinutes = [60, 240, 480, 960];
-const sizeNeed: ColonyRole[] = ["member", "chief", "manager", "president"];
+// 手持ちのお菓子（Tasks.ColonySize の順）。既定の見積は倍々で 1 / 2 / 4 / 8 / 16MH、その上は
+// 40MH（1週間）・80MH（2週間）・160MH（1か月）（2026-12-10 社長要望）。置いてから吹き出しで直せる。
+const sizeKinds: Kind[] = kindBySize;
+const sizeMinutes = [60, 120, 240, 480, 960, 2400, 4800, 9600];
+const sizeSpan = ["", "", "", "", "", "1週間", "2週間", "1か月"];
+/** 置いたときの期日（今日から何日後）。大きなお菓子ほど先にする。 */
+const sizeDueDays = [7, 7, 21, 21, 21, 28, 42, 60];
+const sizeNeed: ColonyRole[] = ["member", "chief", "manager", "president", "president", "president", "president", "president"];
+/** 手持ちの欄に書く短い名前（欄の幅に収まるように。正式な名前は sweetSizeLabel）。 */
+const slotName = ["かけら", "角砂糖", "キャンディー", "板チョコ", "ロールケーキ", "ホールケーキ", "スイカ", "お菓子の家"];
+/** 手持ちの欄に一度に見せる数。残りは左右に送る（欄の幅は4つ分のまま）。 */
+const TRAY_SHOWN = 4;
 
 function dateAfter(days: number) {
   const d = new Date();
@@ -92,6 +112,22 @@ function thisMonth() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
+
+const iconScale: Partial<Record<Kind, number>> = {
+  crumb: 1.25,
+  sugar: 0.95,
+  bonbon: 0.42,
+  chocolate: 0.3,
+  cookie: 0.4,
+  lollipop: 0.3,
+};
+/** 大きなお菓子の欄の絵。scale は欄の幅に収まる倍率、center は絵の真ん中（地面の座標）。 */
+const bigIcon: Partial<Record<Kind, { scale: number; center: Point }>> = {
+  rollcake: { scale: 0.215, center: { x: -2, y: -18 } },
+  wholecake: { scale: 0.2, center: { x: 0, y: -6 } },
+  watermelon: { scale: 0.19, center: { x: 0, y: -20 } },
+  candyhouse: { scale: 0.205, center: { x: 2, y: -24 } },
+};
 
 function SweetIcon({ kind, size = 46 }: { kind: Kind; size?: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -104,7 +140,16 @@ function SweetIcon({ kind, size = 46 }: { kind: Kind; size?: number }) {
     const c = canvas.getContext("2d")!;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, size, size);
-    const scale = { crumb: 1.25, sugar: 0.95, bonbon: 0.42, chocolate: 0.3, cookie: 0.4, lollipop: 0.3 }[kind];
+    const big = bigIcon[kind];
+    if (big) {
+      // 板チョコより大きいお菓子は地面と同じ絵を縮めて、絵の真ん中を欄の真ん中に置く。
+      c.translate(size / 2, size * 0.55);
+      c.scale((big.scale * size) / 46, (big.scale * size) / 46);
+      c.translate(-big.center.x, -big.center.y);
+      drawSweetIcon(c, kind as SweetKind);
+      return;
+    }
+    const scale = iconScale[kind] ?? 0.4;
     c.translate(size / 2, size * 0.66);
     c.scale((scale * size) / 46, (scale * size) / 46);
     candy(c, kind, 0, true);
@@ -117,6 +162,8 @@ type Overlay =
   | { kind: "chalk"; world: Point; screen: Point }
   | { kind: "erase"; policy: string; screen: Point }
   | { kind: "dig"; parent: string }
+  /** お菓子を消す前の「消しますか？」。pieces = 一緒に消えるかけらの数。 */
+  | { kind: "delete"; task: string; label: string; pieces: number; screen: Point }
   | null;
 /** 落としたばかりのお菓子。保存が返ってきて実物が地図に出るまで、落とした場所にそのまま描く。 */
 interface DraftSweet {
@@ -189,6 +236,25 @@ export function ColonyView(props: Props) {
   selectRef.current = props.onSelect;
   const [carry, setCarry] = useState<{ size: number; x: number; y: number } | null>(null);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
+  /** 手持ちの欄（横に送れる）。端まで送ったら、その側の矢印を消す。 */
+  const tray = useRef<HTMLDivElement>(null);
+  const [trayEdge, setTrayEdge] = useState({ left: false, right: true });
+  function trayCheck() {
+    const el = tray.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2,
+      right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setTrayEdge((now) => (now.left === left && now.right === right ? now : { left, right }));
+  }
+  /** 欄1つ分の幅（すき間込み）。スマホでは欄が小さい。 */
+  function trayUnit(el: HTMLElement) {
+    const first = el.firstElementChild as HTMLElement | null;
+    return (first?.offsetWidth ?? 62) + (parseFloat(getComputedStyle(el).columnGap) || 6);
+  }
+  function trayStep(direction: number) {
+    const el = tray.current;
+    if (el) el.scrollBy({ left: direction * 2 * trayUnit(el), behavior: "smooth" });
+  }
   const canvas = useRef<HTMLCanvasElement>(null);
   const nestCanvas = useRef<HTMLCanvasElement>(null);
   const fieldRef = useRef<HTMLDivElement>(null);
@@ -378,6 +444,7 @@ export function ColonyView(props: Props) {
     canEditAreas: () => boolean;
     drawArea: (box: Box) => void;
     editArea: (id: string, box: Box, delta: Point | null) => void;
+    askDelete: (id: string) => void;
   }>();
 
   function say(text: string, error = false) {
@@ -445,7 +512,7 @@ export function ColonyView(props: Props) {
         name: `新しい${sweetSizeLabel[size]}`,
         size,
         assigned_manhour: sizeMinutes[size],
-        end_date: dateAfter(size >= 2 ? 21 : 7),
+        end_date: dateAfter(sizeDueDays[size] ?? 21),
         x: point.x,
         y: point.y,
         keep,
@@ -692,6 +759,27 @@ export function ColonyView(props: Props) {
       }
       setDraftArea({ box });
     },
+    askDelete(id) {
+      // 選んだお菓子を Delete キー（または詳細の「削除」）で消す。消せないと分かっているものは、聞く前に理由を出す。
+      if (mode !== "outside" || !user?.IsActive || pending) return;
+      const task = tasks.find((t) => t.Id === id);
+      if (!task) return;
+      const label = `「${formatDisplayText(task.Name) || "お菓子"}」`;
+      const refusal = deleteRefusal(tasks, id, label, {
+        actor,
+        manager: !!permissions?.CreateArea,
+        timing: new Set(timer ? [timer.TaskId] : []),
+      });
+      if (refusal) {
+        say(refusal, true);
+        return;
+      }
+      const food = world.foods.find((f) => f.id === (foodOf.get(id) ?? id));
+      const rect = canvas.current?.getBoundingClientRect();
+      const at = food ? scene.current?.screenAt(positionAt(food, Date.now())) : undefined;
+      const screen = keepInside(at ?? { x: (rect?.width ?? 600) / 2, y: (rect?.height ?? 400) / 3 }, 130);
+      setOverlay({ kind: "delete", task: id, label, pieces: subtreeOf(tasks, id).length - 1, screen });
+    },
     editArea(id, box, delta) {
       const area = model.areas.find((a) => a.id === id);
       if (!area) return;
@@ -796,6 +884,42 @@ export function ColonyView(props: Props) {
     const timeout = window.setTimeout(() => setDelivery(null), 1700);
     return () => window.clearTimeout(timeout);
   }, [delivery]);
+  // Delete キー: 選んでいるお菓子を消す（「消しますか？」を出す）。字を打っている欄の中では効かせない。
+  const deleteKey = useRef<() => void>(() => undefined);
+  deleteKey.current = () => {
+    if (overlay) return;
+    const id = panel === "task" ? selectedId : panel ? null : cardRoot?.Id ?? null;
+    if (id) handlers.current?.askDelete(id);
+  };
+  useEffect(() => {
+    const onDelete = (event: KeyboardEvent) => {
+      if (event.key !== "Delete" || event.repeat) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      event.preventDefault();
+      deleteKey.current();
+    };
+    window.addEventListener("keydown", onDelete);
+    return () => window.removeEventListener("keydown", onDelete);
+  }, []);
+  /** 消す（「消しますか？」で「消す」を押した）。割ったかけらを消したときは、残ったお菓子を選んだままにする。 */
+  async function removeSweet(id: string, label: string) {
+    const result = { parent: null as string | null };
+    const ok = await act(
+      async () => {
+        result.parent = (await api.colonyDeleteSweet(actor, id)).parent_task_id;
+      },
+      `${label}を消しました`,
+      true,
+    );
+    if (!ok) return;
+    setOverlay(null);
+    setPanel(null);
+    setJustDropped(null);
+    const parent = result.parent ? tasks.find((t) => t.Id === result.parent) : undefined;
+    // 親がお菓子（エリアでない）なら、そのお菓子の吹き出しを出したままにする。
+    props.onSelect(parent?.ParentTaskId ? foodOf.get(parent.Id) ?? parent.Id : null);
+  }
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
@@ -810,6 +934,25 @@ export function ColonyView(props: Props) {
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, []);
+
+  // 手持ちの欄はホイールでも横に送る（縦に回しても横へ）。巣の中から戻ったときは欄を作り直すので付け直す。
+  useEffect(() => {
+    const el = tray.current;
+    if (!el) return;
+    trayCheck();
+    const onWheel = (event: WheelEvent) => {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      event.preventDefault();
+      el.scrollBy({ left: Math.sign(delta) * trayUnit(el), behavior: "smooth" });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("resize", trayCheck);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      window.removeEventListener("resize", trayCheck);
+    };
+  }, [mode]);
 
   // 手持ちのお菓子をつかんで、地面へ落とす。
   useEffect(() => {
@@ -828,7 +971,8 @@ export function ColonyView(props: Props) {
         return;
       }
       // まず落とした場所にそのまま置き、寄っていった吹き出しで名前などを直接書いてもらう（2026-11-28 社長要望）。
-      const at = clampInto(frame.box, point);
+      // 大きなお菓子ほど枠の内側へ寄せる（描いたお菓子が枠からはみ出さないように）。
+      const at = clampInto(frame.box, point, sweetEdgeGap(sweetSize({ kind: sizeKinds[size] as SweetKind })));
       setPanel(null);
       props.onSelect(null);
       scene.current?.focus(at);
@@ -885,7 +1029,7 @@ export function ColonyView(props: Props) {
   );
   const parent = tasks.find((task) => task.Id === selected?.ParentTaskId);
   const inside = mode === "inside" || mode === "diving";
-  const maxSize = permissions?.MaxSweetSize ?? (user?.IsTopManager ? 3 : 0);
+  const maxSize = permissions?.MaxSweetSize ?? (user?.IsTopManager ? sizeKinds.length - 1 : 0);
   const viewLabel = zoom < 76 ? "社長目線" : zoom < 134 ? "課長目線" : "現場目線";
   const cardBase = org
     ? {
@@ -958,34 +1102,52 @@ export function ColonyView(props: Props) {
             </div>
             <div className="hotbar" role="toolbar" aria-label="手持ちと道具">
               <span className="hotbar-label">手持ち</span>
-              {sizeKinds.map((kind, size) => {
-                const locked = size > maxSize || !user?.IsActive;
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    className={"slot" + (locked ? " locked" : "")}
-                    disabled={locked}
-                    title={
-                      locked
-                        ? `${sweetSizeLabel[size]}を置けるのは${roleLabel[sizeNeed[size]]}以上です`
-                        : `${sweetSizeLabel[size]}をつかんでエリアへ落とす（見積 ${sizeMinutes[size] / 60}MH）`
-                    }
-                    onPointerDown={(e: ReactPointerEvent) => {
-                      if (locked) return;
-                      e.preventDefault();
-                      setOverlay(null);
-                      setCarry({ size, x: e.clientX, y: e.clientY });
-                    }}
-                  >
-                    <SweetIcon kind={kind} size={40} />
-                    <small>{sweetSizeLabel[size]}</small>
-                    {/* 置いたときの見積の初期値（2026-12-08 社長要望）。数字は sizeMinutes から作る。 */}
-                    <b className="slot-mh">{sizeMinutes[size] / 60}MH</b>
-                    {locked && <i aria-hidden="true">🔒</i>}
+              {/* お菓子は8種類。欄の幅は4つ分のまま、左右の矢印・ホイール・横スワイプで送る（2026-12-10 社長要望）。 */}
+              <div className="tray" style={{ "--tray-shown": TRAY_SHOWN } as CSSProperties}>
+                <div className="tray-track" ref={tray} onScroll={trayCheck}>
+                  {sizeKinds.map((kind, size) => {
+                    const locked = size > maxSize || !user?.IsActive;
+                    const span = sizeSpan[size] ? ` = ${sizeSpan[size]}` : "";
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        className={"slot" + (locked ? " locked" : "")}
+                        disabled={locked}
+                        title={
+                          locked
+                            ? `${sweetSizeLabel[size]}を置けるのは${roleLabel[sizeNeed[size]]}${sizeNeed[size] === "president" ? "だけ" : "以上"}です`
+                            : `${sweetSizeLabel[size]}をつかんでエリアへ落とす（見積 ${sizeMinutes[size] / 60}MH${span}）`
+                        }
+                        onPointerDown={(e: ReactPointerEvent) => {
+                          if (locked) return;
+                          e.preventDefault();
+                          setOverlay(null);
+                          setCarry({ size, x: e.clientX, y: e.clientY });
+                        }}
+                      >
+                        <SweetIcon kind={kind} size={40} />
+                        <small className={slotName[size].length >= 7 ? "longer" : slotName[size].length >= 6 ? "long" : undefined}>
+                          {slotName[size]}
+                        </small>
+                        {/* 置いたときの見積の初期値（2026-12-08 社長要望）。数字は sizeMinutes から作る。 */}
+                        <b className="slot-mh">{sizeMinutes[size] / 60}MH</b>
+                        {locked && <i aria-hidden="true">🔒</i>}
+                      </button>
+                    );
+                  })}
+                </div>
+                {trayEdge.left && (
+                  <button type="button" className="tray-arrow left" aria-label="手持ちを左へ送る" onClick={() => trayStep(-1)}>
+                    ‹
                   </button>
-                );
-              })}
+                )}
+                {trayEdge.right && (
+                  <button type="button" className="tray-arrow right" aria-label="手持ちを右へ送る" onClick={() => trayStep(1)}>
+                    ›
+                  </button>
+                )}
+              </div>
               <span className="hotbar-sep" />
               <button
                 type="button"
@@ -1124,6 +1286,7 @@ export function ColonyView(props: Props) {
                         ? () => void submit(() => props.onOpenToday(selected.Id))
                         : undefined
                     }
+                    onDelete={parent && user?.IsActive ? () => handlers.current?.askDelete(selected.Id) : undefined}
                   />
                 )}
               </aside>
@@ -1374,6 +1537,33 @@ export function ColonyView(props: Props) {
             </div>
           </div>
         )}
+        {overlay?.kind === "delete" && (
+          <div
+            className="floating-form delete-confirm"
+            role="alertdialog"
+            aria-label="お菓子を消す"
+            style={{ left: overlay.screen.x, top: overlay.screen.y } as CSSProperties}
+          >
+            <p>{overlay.label}を消しますか？</p>
+            <small>
+              {overlay.pieces > 0 ? `割ったかけら${overlay.pieces}つも一緒に消えます。` : ""}消すと元には戻せません。
+            </small>
+            <div className="actions">
+              <button
+                type="button"
+                className="tool-btn danger"
+                disabled={pending}
+                autoFocus
+                onClick={() => void removeSweet(overlay.task, overlay.label)}
+              >
+                消す
+              </button>
+              <button type="button" className="tool-btn" onClick={() => setOverlay(null)}>
+                やめる
+              </button>
+            </div>
+          </div>
+        )}
         {overlay?.kind === "dig" && (
           <DigForm
             parentName={layout.byId.get(overlay.parent)?.name ?? "部屋"}
@@ -1549,6 +1739,7 @@ function TaskPanel({
   onComplete,
   onReopen,
   onToday,
+  onDelete,
 }: {
   task: Task;
   parent: Task | undefined;
@@ -1564,6 +1755,8 @@ function TaskPanel({
   onComplete: () => void;
   onReopen: () => void;
   onToday: (() => void) | undefined;
+  /** エリア（一番上のタスク）には出さない。消せるかの確かめは押したとき（理由はトーストで出す）。 */
+  onDelete: (() => void) | undefined;
 }) {
   const [memo, setMemo] = useState(task.Memo ?? "");
   const [estimate, setEstimate] = useState(String(task.AssignedManHour / 60));
@@ -1651,6 +1844,17 @@ function TaskPanel({
         {leaf && onToday && !terminal && (
           <button type="button" className="tool-btn" disabled={pending} onClick={onToday}>
             Todayで作業
+          </button>
+        )}
+        {onDelete && (
+          <button
+            type="button"
+            className="tool-btn danger"
+            disabled={pending}
+            title="置いたけれど要らなくなったお菓子を消します（Delete キーでも消せます）"
+            onClick={onDelete}
+          >
+            削除
           </button>
         )}
       </div>

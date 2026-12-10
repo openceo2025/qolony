@@ -399,7 +399,10 @@ export interface Task {
   IQuavisConflictMessage: string | null;
   PlannedDeliverables: Deliverable[];
   OutputDeliverables: Deliverable[];
-  /** 巣の外で置いたお菓子の大きさ。0=かけら 1=角砂糖 2=包みキャンディー 3=板チョコ。古いタスクは null。 */
+  /**
+   * 巣の外で置いたお菓子の大きさ。0=かけら 1=角砂糖 2=包みキャンディー 3=板チョコ
+   * 4=ロールケーキ 5=ホールケーキ 6=スイカ 7=お菓子の家。古いタスクは null。
+   */
   ColonySize?: number | null;
 }
 

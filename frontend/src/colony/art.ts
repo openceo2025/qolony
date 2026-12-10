@@ -139,7 +139,78 @@ export const artSize: Record<Kind, number> = {
   chocolate: 88,
   lollipop: 79,
   crumb: 16,
+  rollcake: 70,
+  wholecake: 92,
+  watermelon: 100,
+  candyhouse: 110,
 };
+/** いちご（ロールケーキ・ホールケーキの飾り）。(x, y) は実の下端あたり。 */
+export function strawberry(c: Ctx, x: number, y: number, s = 1) {
+  c.save();
+  c.translate(x, y);
+  c.scale(s, s);
+  paint(c, "M0 8 Q-8 3 -7.5 -2.5 Q-6 -8 0 -7 Q6 -8 7.5 -2.5 Q8 3 0 8 Z", "#e23b4a");
+  paint(c, "M0 8 Q4 4 6 -2 Q7.6 2 4 5.5 Z", "#b52636");
+  oval(c, -2.8, -2.6, 1.4, 2.3, "#ff9c9c", -0.3);
+  for (const [sx, sy] of [
+    [-3.4, 1.4],
+    [2.2, -0.8],
+    [0, 4],
+    [3.4, 3],
+    [-1, -3.6],
+  ])
+    oval(c, sx, sy, 0.5, 0.75, "#ffe9a8");
+  paint(c, "M0 -7 L-5.5 -9.5 L-2 -8.2 L-0.6 -12 L1.2 -8.2 L5.5 -9.8 L2.2 -6.6 Z", "#4f9a3c");
+  c.restore();
+}
+/** 絞り出したクリーム。 */
+export function rosette(c: Ctx, x: number, y: number, s = 1) {
+  oval(c, x + 0.6 * s, y + 1.4 * s, 6.2 * s, 3 * s, "#e6d5bd");
+  oval(c, x, y, 5.6 * s, 3.6 * s, "#fffaf0");
+  oval(c, x - 0.8 * s, y - 2.6 * s, 3.4 * s, 2.5 * s, "#fffdf8");
+  oval(c, x - 0.2 * s, y - 4.6 * s, 1.6 * s, 1.4 * s, "#ffffff");
+}
+/** ロールケーキの輪切り（運び出すかけら）。「の」の字のクリームが見える。 */
+function rollSlice(c: Ctx) {
+  paint(c, "M-9 4 L9 4 L9 -30 L-9 -30 Z", "#d9994f");
+  oval(c, 9, -13, 8, 17, "#c98a45");
+  oval(c, 9, -13, 7, 15.4, "#f4cf7d");
+  stroke(c, "M9 -26 Q15 -24 15 -13 Q15 -2 9 -2 Q4 -2 4 -12 Q4 -20 9 -20 Q12 -20 12 -13 Q12 -8 9 -8", "#fffaf0", 2.6);
+  oval(c, 9, -13, 1.6, 2.4, "#e23b4a");
+  oval(c, -2, -31, 5, 3, "#fffaf0");
+}
+/** ケーキの一切れ（ホールケーキから運び出すかけら）。 */
+function cakeSlice(c: Ctx) {
+  paint(c, "M-22 4 L14 4 L14 -18 L-22 -18 Z", "#f4cf7d");
+  paint(c, "M-22 -9.5 L14 -9.5 L14 -5 L-22 -5 Z", "#fffaf0");
+  oval(c, -12, -7.2, 3.4, 1.9, "#e23b4a");
+  oval(c, 2, -7.2, 3.4, 1.9, "#e23b4a");
+  paint(c, "M-22 -18 L14 -18 L14 -14.5 L-22 -14.5 Z", "#fffaf0");
+  paint(c, "M-22 4 L14 4 L14 2 L-22 2 Z", "#e2ad5e");
+  paint(c, "M-22 -18 L14 -18 L24 -28 Z", "#fffdf6");
+  paint(c, "M14 4 L14 -18 L24 -28 L24 -6 Z", "#ecdcc4");
+  strawberry(c, 14, -27, 0.75);
+}
+/** 切ったスイカ（運び出すかけら）。 */
+function melonWedge(c: Ctx) {
+  paint(c, "M-25 -2 Q0 10 25 -2 L0 -34 Z", "#e5434d");
+  paint(c, "M-27 -2 Q0 12 27 -2 Q0 19 -27 -2 Z", "#3c8a3a");
+  stroke(c, "M-24 -1 Q0 10 24 -1", "#eef3d8", 2.2);
+  for (const [x, y] of [
+    [-8, -9],
+    [6, -11],
+    [0, -19],
+    [-4, -3],
+    [10, -3],
+  ])
+    oval(c, x, y, 1.1, 1.9, "#2b1a14", 0.2);
+}
+/** お菓子の家の屋根の一枚（運び出すかけら）。 */
+function houseTile(c: Ctx) {
+  paint(c, "M-17 -1 L-12 -19 L17 -21 L15 -1 Z", "#b9702f");
+  paint(c, "M-15 -5 L-11 -17 L15 -19 L13 -5 Z", "#de9450");
+  stroke(c, "M-11 -15 Q-5 -12 1 -15 Q7 -18 13 -15", "#fffaf0", 2);
+}
 function sugar(c: Ctx) {
   paint(c, "M-22 -28 L3 -39 L25 -29 L0 -16 Z", "#fff6d9");
   paint(c, "M-22 -28 L0 -16 L0 9 L-22 -3 Z", "#f6e3b6");
@@ -270,6 +341,19 @@ export function candy(c: Ctx, kind: Kind, piece: number, shadow = true) {
       break;
     case "crumb":
       crumb(c);
+      break;
+    // 板チョコより大きいお菓子。地面の絵は sweetArt.ts。ここは運び出すかけら（と、ほかに絵の無いとき）。
+    case "rollcake":
+      rollSlice(c);
+      break;
+    case "wholecake":
+      cakeSlice(c);
+      break;
+    case "watermelon":
+      melonWedge(c);
+      break;
+    case "candyhouse":
+      houseTile(c);
   }
   c.restore();
 }
