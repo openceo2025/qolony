@@ -409,6 +409,32 @@ class ColonyPlacement(Base):
     )
 
 
+class TaskEstimateChange(Base):
+    """見積を直した記録。誰が・いつ・何分から何分に変えたか（2026-12-15 社長決定）。
+
+    見積は置いた人が付け、担当本人も直せる。直せる人を絞る代わりに、直した跡を必ず残す。
+    作ったときの見積は記録しない（Tasks.CreatorUserId と CreateDate で分かる）。
+    """
+
+    __tablename__ = "TaskEstimateChanges"
+
+    Id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    TaskId: Mapped[str] = mapped_column(
+        String(36), ForeignKey("Tasks.Id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # 操作した人が分からない内部の更新では空。
+    ChangedByUserId: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("Users.Id", ondelete="SET NULL"), nullable=True
+    )
+    ChangedAt: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, server_default=func.now()
+    )
+    OldMinutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    NewMinutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    # どの操作で変えたか: edit（タスク詳細・巣の外の吹き出し）/ split_view（分割画面の一括編集）/ resplit（再分割）。
+    Source: Mapped[str] = mapped_column(String(32), nullable=False, default="edit", server_default="edit")
+
+
 PolicyText = Text
 
 

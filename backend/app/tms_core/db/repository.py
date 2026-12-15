@@ -29,6 +29,7 @@ from .models import (
     Project,
     RawWorklog,
     Task,
+    TaskEstimateChange,
     TimerSession,
     User,
 )
@@ -531,13 +532,57 @@ class TmsRepository:
                 raise ValueError("繧ｿ繧ｹ繧ｯ縺悟ｭ伜惠縺励∪縺帙ｓ")
             task.ActualManHour = actual_manhour
 
-    def update_task_assigned_manhours(self, assigned_by_task_id: dict[str, int]) -> None:
+    def update_task_assigned_manhours(
+        self,
+        assigned_by_task_id: dict[str, int],
+        *,
+        changed_by_user_id: str | None = None,
+        source: str = "edit",
+    ) -> None:
         with self._session() as session:
             for task_id, assigned_manhour in assigned_by_task_id.items():
                 task = session.get(Task, task_id)
                 if task is None:
                     raise ValueError("繧ｿ繧ｹ繧ｯ縺悟ｭ伜惠縺励∪縺帙ｓ")
+                self._record_estimate_change(
+                    session, task, int(assigned_manhour), changed_by_user_id=changed_by_user_id, source=source
+                )
                 task.AssignedManHour = int(assigned_manhour)
+
+    @staticmethod
+    def _record_estimate_change(
+        session: Session,
+        task: Task,
+        new_minutes: int,
+        *,
+        changed_by_user_id: str | None,
+        source: str,
+    ) -> None:
+        """見積が変わるときだけ、変える前と後を同じトランザクションで記録する（値を書いて記録が無い、を起こさない）。"""
+        old_minutes = int(task.AssignedManHour)
+        if old_minutes == new_minutes:
+            return
+        session.add(
+            TaskEstimateChange(
+                Id=str(uuid4()),
+                TaskId=task.Id,
+                ChangedByUserId=changed_by_user_id,
+                ChangedAt=datetime.now(),
+                OldMinutes=old_minutes,
+                NewMinutes=new_minutes,
+                Source=source,
+            )
+        )
+
+    def list_task_estimate_changes(self, task_id: str) -> list[TaskEstimateChange]:
+        """見積を直した記録。古い順。"""
+        with self._session() as session:
+            stmt = (
+                select(TaskEstimateChange)
+                .where(TaskEstimateChange.TaskId == task_id)
+                .order_by(TaskEstimateChange.ChangedAt, TaskEstimateChange.Id)
+            )
+            return list(session.scalars(stmt).all())
 
     def update_task_progress_rate(self, task_id: str, progress_rate: float) -> None:
         with self._session() as session:
@@ -651,12 +696,16 @@ class TmsRepository:
         start_date: date,
         end_date: date,
         assignee_user_id: str,
+        changed_by_user_id: str | None = None,
     ) -> None:
         """Split画面の既存行で編集できる項目を、一つのトランザクションで保存する。"""
         with self._session() as session:
             task = session.get(Task, task_id)
             if task is None:
                 raise ValueError("task not found")
+            self._record_estimate_change(
+                session, task, int(assigned_manhour), changed_by_user_id=changed_by_user_id, source="split_view"
+            )
             task.Name = name
             task.AssignedManHour = int(assigned_manhour)
             task.Memo = memo

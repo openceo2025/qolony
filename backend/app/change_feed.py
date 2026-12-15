@@ -45,6 +45,8 @@ TOPICS: tuple[str, ...] = ("tasks", "members", "colony", "work", "sync", "meta")
 # 表 → 知らせる種類。ここに無い表は念のため全部の種類を進める。
 TABLE_TOPICS: dict[str, tuple[str, ...]] = {
     "Tasks": ("tasks",),
+    # 見積を直した記録。必ず Tasks と同時に書くので、知らせはタスクと同じ。
+    "TaskEstimateChanges": ("tasks",),
     # 担当者名はタスク一覧にも出る。役職は巣にも出る。
     "Users": ("tasks", "members", "colony", "meta"),
     "MemberProfiles": ("members",),

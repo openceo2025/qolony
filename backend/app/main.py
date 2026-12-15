@@ -1196,6 +1196,13 @@ def set_task_assigned_manhour(task_id: str, body: TaskAssignedManHourBody) -> di
         return _task_mutation_payload(rt, task_id)
 
 
+@app.get("/api/tasks/{task_id}/estimate-changes")
+def get_task_estimate_changes(task_id: str) -> dict[str, Any]:
+    """見積を直した記録。見積は WBS と同じく誰でも見られるので、記録も誰でも読める。"""
+    rt = get_runtime()
+    return {"TaskId": task_id, "Changes": to_jsonable(rt.service.task_estimate_changes(task_id))}
+
+
 @app.post("/api/tasks/{task_id}/assignment")
 def update_task_assignment(task_id: str, body: TaskAssignmentBody) -> dict[str, Any]:
     rt = get_runtime()

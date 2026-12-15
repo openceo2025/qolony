@@ -29,6 +29,7 @@ REVISION_0013 = "0013_add_iquavis_task_baselines"
 REVISION_0014 = "0014_add_task_updated_by"
 REVISION_0015 = "0015_add_colony_org"
 REVISION_0016 = "0016_add_colony_placements"
+REVISION_0017 = "0017_add_task_estimate_changes"
 
 MIGRATION_ORDER = (
     REVISION_0001,
@@ -47,6 +48,7 @@ MIGRATION_ORDER = (
     REVISION_0014,
     REVISION_0015,
     REVISION_0016,
+    REVISION_0017,
 )
 REVISION_RANK = {revision: index for index, revision in enumerate(MIGRATION_ORDER)}
 
@@ -128,6 +130,9 @@ def infer_revision_from_schema(db_path: Path) -> str | None:
         return None
 
     member_day_configs = snapshot.get("MemberDayConfigs")
+    if "TaskEstimateChanges" in snapshot:
+        return REVISION_0017
+
     if "ColonyPlacements" in snapshot:
         return REVISION_0016
 

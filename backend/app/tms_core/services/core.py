@@ -1490,10 +1490,29 @@ class TmsService:
             raise UserInputError("完了・中止タスクは編集できません")
 
         assigned_updates: dict[str, int] = {task.Id: int(assigned_manhour)}
-        self.repository.update_task_assigned_manhours(assigned_updates)
+        self.repository.update_task_assigned_manhours(
+            assigned_updates, changed_by_user_id=operator_user_id, source="edit"
+        )
         changed_task_ids = self.recompute_all_task_progress()
         changed_task_ids.update(assigned_updates.keys())
         self._queue_iquavis_progress_sync_for_tasks(changed_task_ids)
+
+    def task_estimate_changes(self, task_id: str) -> list[dict[str, Any]]:
+        """見積を直した記録（古い順）。誰が・いつ・何分から何分に・どの操作で。"""
+        if self.repository.get_task(task_id) is None:
+            raise UserInputError("タスクが見つかりません")
+        names = {user.Id: user.Name for user in self.repository.list_users()}
+        return [
+            {
+                "ChangedAt": change.ChangedAt,
+                "ChangedByUserId": change.ChangedByUserId,
+                "ChangedByUserName": names.get(change.ChangedByUserId or "", ""),
+                "OldMinutes": int(change.OldMinutes),
+                "NewMinutes": int(change.NewMinutes),
+                "Source": change.Source,
+            }
+            for change in self.repository.list_task_estimate_changes(task_id)
+        ]
 
     def update_task_assignee_and_end_date(
         self,
@@ -2017,6 +2036,7 @@ class TmsService:
                         start_date=start_date,
                         end_date=end_date,
                         assignee_user_id=assignee_user_id,
+                        changed_by_user_id=operator_user_id,
                     )
                     cached_task = project_task_maps_by_id[task.ProjectId].get(task.Id)
                     for updated_task in (task, cached_task):
@@ -3249,7 +3269,9 @@ class TmsService:
                 for row in parsed_rows
                 if row["ExistingTaskId"]
             }
-            self.repository.update_task_assigned_manhours(assigned_updates)
+            self.repository.update_task_assigned_manhours(
+                assigned_updates, changed_by_user_id=operator_user_id, source="resplit"
+            )
 
             for row in parsed_rows:
                 existing_task_id = row["ExistingTaskId"]
