@@ -186,6 +186,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ user_id: userId, ...policy }),
     }),
+  /** 消しゴムでこすった線や字をまとめて消す（行は残り、誰がいつ消したかが記録される）。 */
+  colonyErasePolicies: (userId: string, policyIds: string[]) =>
+    request<{ status: string; erased: number }>("/api/colony/policies/erase", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, policy_ids: policyIds }),
+    }),
   colonyErasePolicy: (userId: string, policyId: string) =>
     request<{ status: string }>(`/api/colony/policies/${encodeURIComponent(policyId)}/erase`, {
       method: "POST",

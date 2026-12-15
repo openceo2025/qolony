@@ -30,6 +30,27 @@ def test_missing_role_is_403_with_message(tmp_path, monkeypatch) -> None:
     assert "社長" in res.json()["detail"]
 
 
+def test_eraser_rubs_out_lines_and_words_and_keeps_who_erased(tmp_path, monkeypatch) -> None:
+    client, ids = _client(tmp_path, monkeypatch)
+    write = lambda body: client.post("/api/colony/policies", json={"user_id": ids["top"], **body}).json()["policy_id"]
+    word = write({"kind": "text", "text": "お客様第一", "x": 0, "y": 0})
+    line = write({"kind": "line", "x": 0, "y": 0, "points": [[0, 0], [100, 40]]})
+    kept = write({"kind": "text", "text": "安全第一", "x": 500, "y": 0})
+
+    # "erase" が方針の ID として扱われない（書き直しの道より前にある）。
+    refused = client.post("/api/colony/policies/erase", json={"user_id": ids["worker"], "policy_ids": [word]})
+    assert refused.status_code == 403
+    res = client.post("/api/colony/policies/erase", json={"user_id": ids["top"], "policy_ids": [word, line, word]})
+    assert res.status_code == 200
+    assert res.json()["erased"] == 2
+
+    org = client.get("/api/colony/org", params={"user_id": ids["worker"]}).json()
+    assert [p["Id"] for p in org["Policies"]] == [kept]
+    erased = client.get("/api/colony/policies/erased").json()["items"]
+    assert {item["Id"] for item in erased} == {word, line}
+    assert all(item["ErasedByUserId"] == ids["top"] and item["ErasedAt"] for item in erased)
+
+
 def test_president_digs_room_and_members_join(tmp_path, monkeypatch) -> None:
     client, ids = _client(tmp_path, monkeypatch)
     res = client.post("/api/colony/rooms", json={"user_id": ids["top"], "name": "営業課"})

@@ -470,10 +470,40 @@ class ColonyService:
         )
 
     def erase_policy(self, actor_id: str, policy_id: str) -> None:
+        self.erase_policies(actor_id, [policy_id])
+
+    def erase_policies(self, actor_id: str, policy_ids: list[str]) -> int:
+        """消しゴム（2026-12-15 社長指摘）。消せるのは書ける人（社長）と同じ。誰の字でも消せる。
+
+        行は残して、誰がいつ消したかを付ける（見積の変更記録と同じ考え方）。消した数を返す。
+        """
         actor = self._actor(actor_id)
         if not can_write_policy(self._role(actor)):
             raise ColonyPermissionError("方針を消せるのは社長だけです")
-        self.repository.delete_colony_policy(policy_id)
+        ids = list(dict.fromkeys(pid for pid in policy_ids if pid.strip()))
+        if len(ids) > 500:
+            raise UserInputError("一度に消せるのは500件までです。範囲を分けてください")
+        if not ids:
+            raise UserInputError("消す線や字を選んでください")
+        return self.repository.erase_colony_policies(ids, erased_by_user_id=actor.Id)
+
+    def erased_policies(self) -> list[dict[str, Any]]:
+        """消しゴムで消した方針の記録（新しい順）。何を・誰が書き・誰がいつ消したか。"""
+        names = {user.Id: display_user_name(user) for user in self.repository.list_users()}
+        return [
+            {
+                "Id": policy.Id,
+                "Kind": policy.Kind,
+                "Text": policy.Text,
+                "AuthorUserId": policy.AuthorUserId,
+                "AuthorName": names.get(policy.AuthorUserId or ""),
+                "CreateDate": policy.CreateDate.isoformat() if policy.CreateDate else None,
+                "ErasedAt": policy.ErasedAt.isoformat() if policy.ErasedAt else None,
+                "ErasedByUserId": policy.ErasedByUserId,
+                "ErasedByName": names.get(policy.ErasedByUserId or ""),
+            }
+            for policy in self.repository.list_erased_colony_policies()
+        ]
 
     # ---- エサを置く・エリア・采配 ----
 

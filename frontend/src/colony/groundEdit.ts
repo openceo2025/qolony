@@ -1,6 +1,7 @@
 // 巣の外の地面を編集するときの決まり（純粋関数）。エリアの枠・お菓子の置き場所・チョークの線。
 // サーバー側の最終判定は backend/app/tms_core/domain/colony.py の layout_problem。数値はそちらとそろえる。
 import type { Box, Point } from "./model";
+import type { ColonyPolicy } from "../types";
 
 /** エリアをそろえる格子の目（ワールド座標）。 */
 export const GRID = 50;
@@ -157,6 +158,40 @@ export function distanceToPolyline(p: Point, points: Point[]) {
   let best = Infinity;
   for (let i = 1; i < points.length; i++) best = Math.min(best, distanceToSegment(p, points[i - 1], points[i]));
   return best;
+}
+
+/**
+ * 消しゴムがこの線や字に触れたか（2026-12-15 社長指摘「地面のチョークや文字を消せるようにして」）。
+ * reach = 消しゴムの半径（ワールド座標）。字の幅は描いた字を測って渡す（textWidth、size は字の大きさ）。
+ * 字の箱は描くときと同じ: 横は X を中心に幅いっぱい、縦は基準線 Y の少し下から字の高さまで。
+ */
+export function policyTouched(
+  policy: Pick<ColonyPolicy, "Kind" | "Text" | "X" | "Y" | "Size" | "Points">,
+  p: Point,
+  reach: number,
+  textWidth: (text: string, size: number) => number,
+) {
+  if (policy.Kind === "line") {
+    const line = policy.Points.map(([x, y]) => ({ x, y }));
+    return distanceToPolyline(p, line) <= 3.5 * policy.Size + reach;
+  }
+  if (!policy.Text) return false;
+  const size = 46 * policy.Size;
+  const half = textWidth(policy.Text, size) / 2;
+  return (
+    p.x >= policy.X - half - reach &&
+    p.x <= policy.X + half + reach &&
+    p.y >= policy.Y - size - reach &&
+    p.y <= policy.Y + size * 0.2 + reach
+  );
+}
+
+/** 消しゴムで消したあとに出す一言。「線を2本と字を1つ消しました」。 */
+export function erasedMessage(policies: Pick<ColonyPolicy, "Kind">[]) {
+  const lines = policies.filter((p) => p.Kind === "line").length;
+  const words = policies.length - lines;
+  const parts = [lines ? `線を${lines}本` : "", words ? `字を${words}つ` : ""].filter(Boolean);
+  return parts.length ? `${parts.join("と")}消しました` : "消せる線や字がありませんでした";
 }
 
 export function strokeLength(points: Point[]) {

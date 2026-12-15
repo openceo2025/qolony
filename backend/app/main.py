@@ -376,6 +376,11 @@ class ColonyPolicyBody(BaseModel):
     points: list[list[float]] = Field(default_factory=list)
 
 
+class ColonyPolicyEraseBody(BaseModel):
+    user_id: str
+    policy_ids: list[str] = Field(default_factory=list)
+
+
 class ColonyPolicyUpdateBody(BaseModel):
     user_id: str
     text: str | None = None
@@ -1721,6 +1726,18 @@ def write_colony_policy(body: ColonyPolicyBody) -> dict[str, Any]:
         points=body.points,
     )
     return {"status": "ok", "policy_id": policy_id}
+
+
+# 消しゴム（2026-12-15）。"/api/colony/policies/{policy_id}" より前に書く（後ろだと "erase" が方針の ID として扱われる）。
+@app.post("/api/colony/policies/erase")
+def erase_colony_policies(body: ColonyPolicyEraseBody) -> dict[str, Any]:
+    erased = get_runtime().colony.erase_policies(body.user_id, body.policy_ids)
+    return {"status": "ok", "erased": erased}
+
+
+@app.get("/api/colony/policies/erased")
+def list_erased_colony_policies() -> dict[str, Any]:
+    return {"items": get_runtime().colony.erased_policies()}
 
 
 @app.post("/api/colony/policies/{policy_id}")

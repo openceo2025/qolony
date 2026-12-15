@@ -26,6 +26,7 @@ import {
   grabAt,
   inside,
   moveBox,
+  policyTouched,
   resizeBox,
   simplifyStroke,
   strokeLength,
@@ -63,8 +64,11 @@ const crewDoing: Record<CrewAnt["mode"], string> = {
   carry: "完了したかけらを運搬",
 };
 
-/** chalk = 方針を書く（ドラッグで線・クリックで文字）、area = エリアを作る・動かす・大きさを変える。 */
-export type GroundTool = "chalk" | "area" | null;
+/**
+ * chalk = 方針を書く（ドラッグで線・クリックで文字）、eraser = チョークの線や字をこすって消す（2026-12-15 社長指摘）、
+ * area = エリアを作る・動かす・大きさを変える。
+ */
+export type GroundTool = "chalk" | "eraser" | "area" | null;
 
 export interface SceneState {
   world: World;
@@ -101,6 +105,8 @@ interface Callbacks {
   moveSweet?(id: string, to: Point): void;
   /** チョークで線を引いた。size はチョークの太さ（方針の Size）。 */
   chalkLine?(points: Point[], size: number): void;
+  /** 消しゴムでこすった線や字（方針の ID）。離したときに1回だけまとめて呼ぶ。 */
+  erasePolicies?(ids: string[]): void;
   /** エリアを作る・動かす・大きさを変える権限があるか。 */
   canEditAreas?(): boolean;
   /** 地面に新しいエリアの枠を引いた（格子にそろえてある）。 */
@@ -118,6 +124,8 @@ type Grab =
   | { kind: "refused"; reason: string; told: boolean }
   | { kind: "sweet"; id: string; base: Point; from: Point; area: AreaFrame | null; size: number }
   | { kind: "stroke"; points: Point[] }
+  /** 消しゴムでこすっている。touched = 触れた線や字（離すまで薄く描く）、last = 前の点（速く動かしても間を拾う）。 */
+  | { kind: "rub"; touched: Set<string>; last: Point }
   | { kind: "rubber"; from: Point }
   | { kind: "area"; area: AreaFrame; handle: Handle | "move"; from: Point; preview: Box; delta: Point; problem: string | null; clamp: "contents" | "min" | null };
 
@@ -416,6 +424,32 @@ export function mountScene(
   const areasOf = () => read().world.project?.areas ?? [];
   /** チョークの太さ。書いたときの画面で同じ太さに見えるよう、倍率に合わせる（社長目線で書いた線は太く残る）。 */
   const chalkSize = () => clamp(1 / (base * z), 0.5, 4);
+  /** 消しゴムの半径。どの倍率でも画面で同じ大きさ（14px）。 */
+  const eraserReach = () => 14 / (base * z);
+  /** チョークの字の幅（描くときと同じ書体で測る）。 */
+  const chalkTextWidth = (text: string, size: number) => {
+    c.save();
+    c.font = `700 ${size}px "Yu Mincho","Hiragino Mincho ProN",serif`;
+    const w = c.measureText(text).width;
+    c.restore();
+    return w;
+  };
+  /** 消しゴムで消して、サーバーの返事を待っている線や字。返事を待たずに地面から消して見せる。 */
+  const erasing = new Set<string>();
+  /** 点のまわりで消しゴムが触れた線や字を touched に足す。 */
+  function rubAt(p: Point, touched: Set<string>) {
+    const reach = eraserReach();
+    for (const policy of read().policies ?? []) {
+      if (touched.has(policy.Id) || erasing.has(policy.Id)) continue;
+      if (policyTouched(policy, p, reach, chalkTextWidth)) touched.add(policy.Id);
+    }
+  }
+  /** from から to までこする。速く動かしても間の線を取りこぼさないよう、半径ごとに区切って拾う。 */
+  function rubAlong(from: Point, to: Point, touched: Set<string>) {
+    const steps = Math.max(1, Math.ceil(distance(from, to) / eraserReach()));
+    for (let i = 1; i <= steps; i++)
+      rubAt({ x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps }, touched);
+  }
   /** 編集モードで、点のところにあるエリアの枠（辺・角・内側）。手前に描いたものを優先する。 */
   function areaGrabAt(p: Point) {
     const reach = 12 / (base * z);
@@ -438,6 +472,9 @@ export function mountScene(
       // 中ボタンはどの道具を持っていても地図を動かす。
     } else if (tool === "chalk") {
       grab = { kind: "stroke", points: [w] };
+    } else if (tool === "eraser") {
+      grab = { kind: "rub", touched: new Set(), last: w };
+      rubAt(w, grab.touched);
     } else if (tool === "area") {
       const at = areaGrabAt(w);
       if (at && cb.canEditAreas?.())
@@ -471,6 +508,9 @@ export function mountScene(
       } else if (grab.kind === "stroke") {
         const last = grab.points[grab.points.length - 1];
         if (distance(last, pointer) > 3 / (base * z)) grab.points.push(pointer);
+      } else if (grab.kind === "rub") {
+        rubAlong(grab.last, pointer, grab.touched);
+        grab.last = pointer;
       } else if (drag.moved && grab.kind === "area") {
         const delta = { x: pointer.x - grab.from.x, y: pointer.y - grab.from.y };
         const others = areasOf()
@@ -493,7 +533,7 @@ export function mountScene(
         grab.clamp = clampReason;
       }
       canvas.style.cursor = drag.moved
-        ? grab.kind === "stroke" || grab.kind === "rubber"
+        ? grab.kind === "stroke" || grab.kind === "rubber" || grab.kind === "rub"
           ? "crosshair"
           : grab.kind === "refused"
             ? "not-allowed"
@@ -504,7 +544,7 @@ export function mountScene(
       const tool = read().tool;
       hover = tool ? null : hit(pointer, Date.now());
       hoverArea = tool === "area" ? areaGrabAt(pointer) : null;
-      if (tool === "chalk") canvas.style.cursor = "crosshair";
+      if (tool === "chalk" || tool === "eraser") canvas.style.cursor = "crosshair";
       else if (tool === "area")
         canvas.style.cursor = hoverArea
           ? cb.canEditAreas?.()
@@ -550,6 +590,14 @@ export function mountScene(
       }
       // 大きなお菓子ほど枠の内側へ寄せる（描いたお菓子が枠からはみ出さないように）。
       cb.moveSweet?.(grab.id, grab.area ? clampInto(grab.area.box, to, sweetEdgeGap(grab.size)) : to);
+      return;
+    }
+    if (grab.kind === "rub") {
+      // こすった線や字をまとめて消す。返事を待たずに地面から消して見せる（通らなければ restoreErased で戻す）。
+      if (grab.touched.size) {
+        for (const id of grab.touched) erasing.add(id);
+        cb.erasePolicies?.([...grab.touched]);
+      } else if (click) cb.notice?.("消したい線や字の上をこすってください");
       return;
     }
     if (grab.kind === "stroke" && strokeLength(grab.points) > 14 / (base * z)) {
@@ -826,12 +874,22 @@ export function mountScene(
       }
     });
     // 社長のチョーク。引いて見るとはっきり、寄ると薄くなる。見えるだけで、何にも効かない。
+    // 消しゴム: こすっている線や字は薄く、消しゴムの下にあるもの（離せば消える）は赤みを帯びて見せる。
+    if (erasing.size) {
+      const live = new Set((policies ?? []).map((p) => p.Id));
+      for (const id of erasing) if (!live.has(id)) erasing.delete(id);
+    }
+    const rubbing = drag?.grab.kind === "rub" ? drag.grab.touched : null;
+    const underEraser = new Set<string>();
+    if (tool === "eraser" && pointer && !rubbing) rubAt(pointer, underEraser);
     for (const policy of policies ?? []) {
-      const alpha = clamp(1.25 - z * 0.75, 0.18, 0.85);
+      if (erasing.has(policy.Id)) continue;
+      const alpha = clamp(1.25 - z * 0.75, 0.18, 0.85) * (rubbing?.has(policy.Id) ? 0.2 : 1);
+      const ink = underEraser.has(policy.Id) ? "#ffb39c" : "#fffaf0";
       c.save();
-      c.globalAlpha = alpha;
-      c.strokeStyle = "#fffaf0";
-      c.fillStyle = "#fffaf0";
+      c.globalAlpha = underEraser.has(policy.Id) ? Math.max(alpha, 0.7) : alpha;
+      c.strokeStyle = ink;
+      c.fillStyle = ink;
       c.lineCap = "round";
       c.lineJoin = "round";
       if (policy.Kind === "line" && policy.Points.length > 1) {
@@ -1293,6 +1351,18 @@ export function mountScene(
         c.stroke();
       }
     }
+    // 消しゴムの当たる範囲。どの倍率でも画面で同じ大きさの輪にする。
+    if (tool === "eraser" && pointer) {
+      c.save();
+      c.beginPath();
+      c.arc(pointer.x, pointer.y, eraserReach(), 0, Math.PI * 2);
+      c.fillStyle = "rgba(255, 250, 240, 0.25)";
+      c.fill();
+      c.lineWidth = 1.5 * px;
+      c.strokeStyle = "#7a5a48";
+      c.stroke();
+      c.restore();
+    }
     // 引いている途中のチョークの線。書き終えたものと同じ見た目にする。
     const stroke = drag?.grab.kind === "stroke" ? drag.grab.points : null;
     if (stroke && stroke.length > 1) {
@@ -1499,6 +1569,10 @@ export function mountScene(
         if (Math.abs(p.x - policy.X) < w / 2 && p.y < policy.Y + size * 0.2 && p.y > policy.Y - size) return policy.Id;
       }
       return null;
+    },
+    /** 消しゴムで消せなかった（サーバーに断られた）線や字を、地面に戻す。 */
+    restoreErased(ids: string[]) {
+      for (const id of ids) erasing.delete(id);
     },
     /** 巣から出てきたとき。入口に寄った状態から引いていく。 */
     leaveNest() {

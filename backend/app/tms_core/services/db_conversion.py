@@ -30,6 +30,7 @@ REVISION_0014 = "0014_add_task_updated_by"
 REVISION_0015 = "0015_add_colony_org"
 REVISION_0016 = "0016_add_colony_placements"
 REVISION_0017 = "0017_add_task_estimate_changes"
+REVISION_0018 = "0018_add_colony_policy_erase"
 
 MIGRATION_ORDER = (
     REVISION_0001,
@@ -49,6 +50,7 @@ MIGRATION_ORDER = (
     REVISION_0015,
     REVISION_0016,
     REVISION_0017,
+    REVISION_0018,
 )
 REVISION_RANK = {revision: index for index, revision in enumerate(MIGRATION_ORDER)}
 
@@ -130,6 +132,9 @@ def infer_revision_from_schema(db_path: Path) -> str | None:
         return None
 
     member_day_configs = snapshot.get("MemberDayConfigs")
+    if "ErasedAt" in snapshot.get("ColonyPolicies", set()):
+        return REVISION_0018
+
     if "TaskEstimateChanges" in snapshot:
         return REVISION_0017
 

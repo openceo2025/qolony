@@ -100,8 +100,33 @@ def test_policy_is_president_only(tmp_path) -> None:
     colony.write_policy(ids["top"], kind="line", text="", x=0, y=0, size=1, points=[[0, 0], [100, 40]])
     org = colony.get_org(ids["worker"])
     assert sorted(p["Text"] for p in org["Policies"]) == ["", "お客様第一"]
+    with pytest.raises(ColonyPermissionError):
+        colony.erase_policies(ids["worker"], [policy])
     colony.erase_policy(ids["top"], policy)
     assert len(colony.get_org(ids["top"])["Policies"]) == 1
+
+
+def test_erased_policy_stays_as_a_record_and_cannot_be_erased_or_moved_twice(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    policy = colony.write_policy(ids["top"], kind="text", text="お客様第一", x=0, y=0, size=1, points=[])
+    assert colony.erase_policies(ids["top"], [policy]) == 1
+    # もう消えているものは数えない（2人が同時にこすっても、2回目は何もしない）。
+    assert colony.erase_policies(ids["top"], [policy, "no-such-policy"]) == 0
+    with pytest.raises(UserInputError):
+        colony.erase_policies(ids["top"], [])
+    with pytest.raises(UserInputError, match="500"):
+        colony.erase_policies(ids["top"], [str(i) for i in range(501)])
+    with pytest.raises(ValueError):
+        colony.move_policy(ids["top"], policy, text="書き直し", x=None, y=None)
+
+    # 行は残り、誰がいつ消したかが分かる。
+    [record] = colony.erased_policies()
+    assert record["Id"] == policy
+    assert record["Text"] == "お客様第一"
+    assert record["ErasedByUserId"] == ids["top"]
+    assert record["ErasedByName"]
+    assert record["ErasedAt"]
+    assert repository.list_colony_policies() == []
 
 
 def test_sweet_size_is_capped_by_role_and_area_needs_manager(tmp_path) -> None:

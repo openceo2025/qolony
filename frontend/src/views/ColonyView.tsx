@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { Icon } from "../colony/Icon";
 import { candy } from "../colony/art";
-import { areaProblem, clampInto } from "../colony/groundEdit";
+import { areaProblem, clampInto, erasedMessage } from "../colony/groundEdit";
 import {
   buildProjectColony,
   colonyCanEdit,
@@ -224,7 +224,7 @@ export function ColonyView(props: Props) {
   const [mode, setMode] = useState<"outside" | "diving" | "inside" | "surfacing">("outside");
   const [focusRoom, setFocusRoom] = useState<string | null>(null);
   const [nestPanel, setNestPanel] = useState<NestPanel>(null);
-  const [tool, setTool] = useState<"chalk" | "area" | "dig" | null>(null);
+  const [tool, setTool] = useState<"chalk" | "eraser" | "area" | "dig" | null>(null);
   const [overlay, setOverlay] = useState<Overlay>(null);
   /** 保存を待っている置き場所。返事を待たずに、置いた・動かした場所へすぐ描く。 */
   const [localSpots, setLocalSpots] = useState<Record<string, ColonyPlacement>>({});
@@ -397,7 +397,7 @@ export function ColonyView(props: Props) {
   }, [layout, activeUsers, org, actor, focusRoom, nestPanel, tool, permissions, contributions, scores]);
   const nestStateRef = useRef(nestState);
   nestStateRef.current = nestState;
-  const groundTool = tool === "chalk" || tool === "area" ? tool : null;
+  const groundTool = tool === "chalk" || tool === "eraser" || tool === "area" ? tool : null;
   // 選んだお菓子には、書き換えられる吹き出し（SweetCard）を出す。一覧から末端を選んだときは、それを含むお菓子。
   const cardFood =
     mode === "outside" && !panel && !groundTool && selectedId
@@ -441,6 +441,7 @@ export function ColonyView(props: Props) {
     canDragSweet: (id: string) => boolean;
     moveSweet: (id: string, to: Point) => void;
     chalkLine: (points: Point[], size: number) => void;
+    erasePolicies: (ids: string[]) => void;
     canEditAreas: () => boolean;
     drawArea: (box: Box) => void;
     editArea: (id: string, box: Box, delta: Point | null) => void;
@@ -741,6 +742,14 @@ export function ColonyView(props: Props) {
         "地面に線を引きました",
       );
     },
+    erasePolicies(ids) {
+      const wanted = new Set(ids);
+      const message = erasedMessage((org?.Policies ?? []).filter((p) => wanted.has(p.Id)));
+      // act は前の保存の最中だと何もしないので、その間にこすったものは消えたように見せず地面に戻す。
+      void act(() => api.colonyErasePolicies(actor, ids), message).then((ok) => {
+        if (!ok) scene.current?.restoreErased(ids);
+      });
+    },
     canEditAreas() {
       return !!permissions?.CreateArea && !!user?.IsActive;
     },
@@ -857,6 +866,7 @@ export function ColonyView(props: Props) {
       canDragSweet: (id) => handlers.current?.canDragSweet(id) ?? false,
       moveSweet: (id, to) => handlers.current?.moveSweet(id, to),
       chalkLine: (points, size) => handlers.current?.chalkLine(points, size),
+      erasePolicies: (ids) => handlers.current?.erasePolicies(ids),
       canEditAreas: () => handlers.current?.canEditAreas() ?? false,
       drawArea: (box) => handlers.current?.drawArea(box),
       editArea: (id, box, delta) => handlers.current?.editArea(id, box, delta),
@@ -1167,6 +1177,25 @@ export function ColonyView(props: Props) {
                 <small>チョーク</small>
                 {!permissions?.WritePolicy && <i aria-hidden="true">🔒</i>}
               </button>
+              {/* 消しゴム（2026-12-15 社長指摘「地面のチョークや文字を消せるようにして」）。消せるのは書ける人（社長）と同じ。 */}
+              <button
+                type="button"
+                className={"slot tool" + (tool === "eraser" ? " on" : "") + (permissions?.WritePolicy ? "" : " locked")}
+                disabled={!permissions?.WritePolicy}
+                title={
+                  permissions?.WritePolicy
+                    ? "消しゴムでチョークの線や字を消す（消したい所をこする・クリック）"
+                    : "消しゴムを使えるのは社長だけです"
+                }
+                onClick={() => {
+                  setOverlay(null);
+                  setTool(tool === "eraser" ? null : "eraser");
+                }}
+              >
+                <span className="eraser-block" aria-hidden="true" />
+                <small>消しゴム</small>
+                {!permissions?.WritePolicy && <i aria-hidden="true">🔒</i>}
+              </button>
               <button
                 type="button"
                 className={"slot tool" + (tool === "area" ? " on" : "") + (permissions?.CreateArea ? "" : " locked")}
@@ -1225,10 +1254,12 @@ export function ColonyView(props: Props) {
               </button>
             </div>
             {!panel && !overlay && !draft && !draftArea && (
-              <div className={"map-hint" + (tool === "chalk" || tool === "area" ? " tool-hint" : "")}>
+              <div className={"map-hint" + (groundTool ? " tool-hint" : "")}>
                 {tool === "chalk"
-                  ? "地面をドラッグして線を引く · クリックで文字を書く · 書いた線や字をクリックすると消せる · Escで終わる"
-                  : tool === "area"
+                  ? "地面をドラッグして線を引く · クリックで文字を書く · 消すときは横の消しゴム · Escで終わる"
+                  : tool === "eraser"
+                    ? "消したい線や字の上をこする（クリックでも消える） · 赤くなったものが消える · Escで終わる"
+                    : tool === "area"
                     ? "空いた地面をドラッグして新しいエリアを作る · 枠の中をドラッグで移動 · 角や辺をドラッグで大きさを変える · Escで終わる"
                     : "お菓子をクリックで編集・ドラッグで場所を変える · 巣のまわりのアリをお菓子へ運ぶと担当、お菓子のアリを外へ出すと外す · 巣の入口で巣の中へ"}
               </div>

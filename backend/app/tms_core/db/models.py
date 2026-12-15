@@ -458,3 +458,6 @@ class ColonyPolicy(Base):
     CreateDate: Mapped[datetime] = mapped_column(
         DateTime(timezone=False), nullable=False, server_default=func.now()
     )
+    # 消しゴムで消したもの（0018）。行は残して印を付け、誰がいつ消したかを記録に残す。画面には出さない。
+    ErasedAt: Mapped[datetime | None] = mapped_column(DateTime(timezone=False), nullable=True)
+    ErasedByUserId: Mapped[str | None] = mapped_column(String(36), nullable=True)

@@ -196,6 +196,16 @@
   margin-bottom: 9px;
   box-shadow: 0 2px 0 #b9ae95;
 }
+/* 消しゴム: 白いゴムに青い紙の帯 */
+.colony .slot .eraser-block {
+  width: 28px;
+  height: 13px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #fbf7ee 0 38%, #3d6fb6 38% 100%);
+  transform: rotate(-28deg);
+  margin-bottom: 7px;
+  box-shadow: 0 2px 0 #9fa7b3;
+}
 .colony .slot .hole {
   width: 36px;
   height: 14px;

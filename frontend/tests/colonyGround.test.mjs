@@ -9,8 +9,10 @@ import {
   boxesOverlap,
   clampInto,
   distanceToPolyline,
+  erasedMessage,
   grabAt,
   moveBox,
+  policyTouched,
   resizeBox,
   simplifyStroke,
   strokeLength,
@@ -86,4 +88,25 @@ test("チョークの線は端を残して間引き、400点を超えない。�
   assert.equal(strokeLength(straight), 100);
   assert.ok(distanceToPolyline({ x: 50, y: 4 }, straight) < 5);
   assert.ok(distanceToPolyline({ x: 50, y: 40 }, straight) > 30);
+});
+
+test("消しゴムは線のそばと字の箱に触れたものだけ消す（半径の分だけ広く拾う）", () => {
+  const width = (text, size) => text.length * size;
+  const line = { Kind: "line", Text: "", X: 0, Y: 0, Size: 1, Points: [[0, 0], [100, 0]] };
+  assert.equal(policyTouched(line, { x: 50, y: 10 }, 8, width), true);
+  assert.equal(policyTouched(line, { x: 50, y: 30 }, 8, width), false);
+  // 字は X を中心に幅いっぱい、基準線 Y から上へ字の高さ（46 × Size）。
+  const word = { Kind: "text", Text: "安全", X: 500, Y: 200, Size: 1, Points: [] };
+  assert.equal(policyTouched(word, { x: 500, y: 180 }, 0, width), true);
+  assert.equal(policyTouched(word, { x: 545, y: 180 }, 0, width), true);
+  assert.equal(policyTouched(word, { x: 560, y: 180 }, 0, width), false);
+  assert.equal(policyTouched(word, { x: 560, y: 180 }, 20, width), true);
+  assert.equal(policyTouched(word, { x: 500, y: 120 }, 0, width), false);
+  assert.equal(policyTouched({ ...word, Text: "" }, { x: 500, y: 180 }, 50, width), false);
+});
+
+test("消したあとの一言は、線と字の数を分けて言う", () => {
+  assert.equal(erasedMessage([{ Kind: "line" }, { Kind: "line" }, { Kind: "text" }]), "線を2本と字を1つ消しました");
+  assert.equal(erasedMessage([{ Kind: "text" }]), "字を1つ消しました");
+  assert.equal(erasedMessage([]), "消せる線や字がありませんでした");
 });

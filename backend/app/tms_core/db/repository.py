@@ -8,7 +8,7 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 import sqlalchemy as sa
-from sqlalchemy import Select, and_, func, select
+from sqlalchemy import Select, and_, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from .models import (
@@ -1692,8 +1692,22 @@ class TmsRepository:
                 session.delete(member)
 
     def list_colony_policies(self) -> list[ColonyPolicy]:
+        """地面に見えている方針。消しゴムで消したものは入れない。"""
         with self._session() as session:
-            return session.scalars(select(ColonyPolicy).order_by(ColonyPolicy.CreateDate, ColonyPolicy.Id)).all()
+            return session.scalars(
+                select(ColonyPolicy)
+                .where(ColonyPolicy.ErasedAt.is_(None))
+                .order_by(ColonyPolicy.CreateDate, ColonyPolicy.Id)
+            ).all()
+
+    def list_erased_colony_policies(self) -> list[ColonyPolicy]:
+        """消しゴムで消した方針（新しく消した順）。誰がいつ消したかの記録。"""
+        with self._session() as session:
+            return session.scalars(
+                select(ColonyPolicy)
+                .where(ColonyPolicy.ErasedAt.is_not(None))
+                .order_by(ColonyPolicy.ErasedAt.desc(), ColonyPolicy.Id)
+            ).all()
 
     def create_colony_policy(
         self,
@@ -1725,7 +1739,7 @@ class TmsRepository:
     def update_colony_policy(self, policy_id: str, *, text: str | None, x: float | None, y: float | None) -> None:
         with self._session() as session:
             policy = session.get(ColonyPolicy, policy_id)
-            if policy is None:
+            if policy is None or policy.ErasedAt is not None:
                 raise ValueError("policy not found")
             if text is not None:
                 policy.Text = text
@@ -1734,11 +1748,20 @@ class TmsRepository:
             if y is not None:
                 policy.Y = y
 
-    def delete_colony_policy(self, policy_id: str) -> None:
+    def erase_colony_policies(self, policy_ids: list[str], *, erased_by_user_id: str) -> int:
+        """消しゴムで消す。行は消さず、誰がいつ消したかを付ける。消した数を返す。
+
+        消しゴムでこすった線と字をまとめて1回で消す（知らせも1回で済む）。
+        もう消えているもの・無いものは数えない（2人が同時にこすっても、2回目は何もしない）。
+        """
         with self._session() as session:
-            policy = session.get(ColonyPolicy, policy_id)
-            if policy is not None:
-                session.delete(policy)
+            # 同時に消しても先に消した人の記録を上書きしない。
+            result = session.execute(
+                update(ColonyPolicy)
+                .where(ColonyPolicy.Id.in_(policy_ids), ColonyPolicy.ErasedAt.is_(None))
+                .values(ErasedAt=datetime.now(), ErasedByUserId=erased_by_user_id)
+            )
+            return result.rowcount
 
     def list_colony_placements(self) -> list[ColonyPlacement]:
         with self._session() as session:
