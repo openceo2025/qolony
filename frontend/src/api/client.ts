@@ -36,11 +36,14 @@ export class ApiError extends Error {
   status: number;
   /** 409のとき、相手の現在値と更新者。競合パネルの表示に使う。 */
   conflict?: TaskEditConflictDetail;
+  /** サーバーが付けた理由のコード（例: takeover_confirm = 実績ごと付け替えてよいかの確認）。 */
+  code?: string;
 
-  constructor(message: string, status: number, conflict?: TaskEditConflictDetail) {
+  constructor(message: string, status: number, conflict?: TaskEditConflictDetail, code?: string) {
     super(message);
     this.status = status;
     this.conflict = conflict;
+    this.code = code;
   }
 }
 
@@ -76,7 +79,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       payload && typeof payload === "object" && "conflict" in payload
         ? ((payload as { conflict?: TaskEditConflictDetail }).conflict ?? undefined)
         : undefined;
-    throw new ApiError(msg, res.status, conflict);
+    const code =
+      payload && typeof payload === "object" && "code" in payload ? String((payload as { code: unknown }).code) : undefined;
+    throw new ApiError(msg, res.status, conflict, code);
   }
 
   return payload as T;
@@ -233,8 +238,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  /** アリを動かす。from だけ = 外す、to だけ = 担当にする、両方 = 付け替え（どちらもお菓子のタスクID）。 */
-  colonyMoveAnt: (userId: string, memberUserId: string, fromSweetId: string | null, toSweetId: string | null) =>
+  /**
+   * アリを動かす。from だけ = 外す、to だけ = 担当にする、両方 = 付け替え（どちらもお菓子のタスクID）。
+   * takeOver = 着手・実績のある仕事を実績ごと付け替える（「はい」を押した後だけ）。無いとサーバーは 409 takeover_confirm で聞き返す。
+   */
+  colonyMoveAnt: (
+    userId: string,
+    memberUserId: string,
+    fromSweetId: string | null,
+    toSweetId: string | null,
+    takeOver = false,
+  ) =>
     request<ColonyAntMoveResult>("/api/colony/ants/move", {
       method: "POST",
       body: JSON.stringify({
@@ -242,6 +256,7 @@ export const api = {
         member_user_id: memberUserId,
         from_sweet_id: fromSweetId,
         to_sweet_id: toSweetId,
+        take_over: takeOver,
       }),
     }),
   /** お菓子（またはかけら）を下のかけらごと消す。消してよいかの最終判断はサーバー（ColonyService.delete_sweet）。 */

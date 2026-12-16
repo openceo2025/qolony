@@ -35,8 +35,12 @@ from app.tms_core.domain.colony import (
     can_move_ant,
     can_move_sweet,
     home_of,
+    TakeoverConfirmationNeeded,
+    can_take_over,
+    piece_movable,
     pieces_to_release,
-    pieces_to_take,
+    pieces_to_take_or_over,
+    takeover_question,
     can_place_sweet,
     can_rename_team,
     can_set_role,
@@ -131,16 +135,13 @@ def _take_refusal(reason: str, label: str, member_name: str, pieces: list[Piece]
         return f"{label}はもう食べ終わっています"
     if reason == "already":
         return f"{label}はもう{member_name}の担当です"
+    # 着手・実績のあるかけらは確かめたうえで付け替える（2026-12-16）ので、ここで断るのはタイマーで計っているものだけ。
     if reason == "locked":
         piece = next((p for p in pieces if p.Status not in ("Completion", "Abort")), None)
         holder = name_of(piece.AssigneeUserId) if piece else "だれか"
-        if piece and piece.Timing:
-            return f"{label}は{holder}がタイマーで計っています。計測中の仕事は付け替えません"
-        if piece and piece.Status == "NotStart":
-            return f"{label}には{holder}の実績があります。実績のある仕事は付け替えません"
-        return f"{label}は{holder}が着手しています。着手済みの仕事は付け替えません"
+        return f"{label}は{holder}がタイマーで計っています。計測中の仕事は付け替えません"
     if reason == "none":
-        return f"{label}に渡せる未着手のかけらがありません"
+        return f"{label}の残りのかけらはタイマーで計っている最中です。計測中の仕事は付け替えません"
     return f"{label}の残りのかけらは1人1つずつ担当しています。割ってかけらを増やしてください"
 
 
@@ -723,11 +724,14 @@ class ColonyService:
         *,
         from_sweet_id: str | None,
         to_sweet_id: str | None,
+        take_over: bool = False,
     ) -> dict[str, Any]:
         """アリを動かす。from だけ = そのお菓子から外す、to だけ = そのお菓子の担当にする、両方 = 付け替え。
 
         決まりは domain/colony.py（pieces_to_take / pieces_to_release / home_of）。
         付け替えは、落とした先で渡せるかけらが無ければ元からも外さない（途中まで動いた状態を作らない）。
+        落とした先のかけらに着手・実績があれば、take_over（画面の「はい」）が無い限り TakeoverConfirmationNeeded で聞き返す。
+        担当を替えたかけらは、実績の記録も新しい担当へ移し、誰が・いつ・誰から誰へ・実績何分かを TaskAssigneeChanges に残す。
         """
         actor = self._actor(actor_id)
         role = self._role(actor)
@@ -739,7 +743,15 @@ class ColonyService:
         if not from_sweet_id and not to_sweet_id:
             raise UserInputError("どのお菓子からどこへ動かすかを指定してください")
         if from_sweet_id == to_sweet_id:
-            return {"status": "ok", "changes": [], "released": [], "taken": [], "kept": 0, "home_user_id": None}
+            return {
+                "status": "ok",
+                "changes": [],
+                "released": [],
+                "taken": [],
+                "kept": 0,
+                "home_user_id": None,
+                "took_over": [],
+            }
 
         tasks = self.repository.list_tasks(self.tms.get_project().Id)
         by_id = {task.Id: task for task in tasks}
@@ -831,6 +843,7 @@ class ColonyService:
             released = [piece.Id for piece in pieces]
 
         taken: list[dict[str, str]] = []
+        takeovers: set[str] = set()
         if to_sweet_id:
             target = sweet(to_sweet_id)
             # 付け替えなら、元から外した後の姿で落とした先を判断する（同じ人が両方に関わることはないが念のため）。
@@ -844,20 +857,40 @@ class ColonyService:
                 )
                 for piece in pieces_of(target)
             ]
-            chosen, reason = pieces_to_take(
+            chosen, reason = pieces_to_take_or_over(
                 pieces, member_id=member.Id, pool_id=home_for(target), active_ids=active_ids
             )
             if reason:
                 raise UserInputError(_take_refusal(reason, _sweet_label(target), name_of(member.Id), pieces, name_of))
+            worked = [piece for piece in chosen if not piece_movable(piece)]
+            if worked:
+                if not can_take_over(role):
+                    raise ColonyPermissionError("着手・実績のある仕事を付け替えられるのは係長以上です")
+                if not take_over:
+                    raise TakeoverConfirmationNeeded(
+                        takeover_question(_sweet_label(target), name_of(member.Id), worked, name_of),
+                        [
+                            {"task_id": piece.Id, "from_user_id": piece.AssigneeUserId, "actual_minutes": piece.ActualMinutes}
+                            for piece in worked
+                        ],
+                    )
+                takeovers.update(piece.Id for piece in worked)
             for piece in chosen:
                 taken.append({"task_id": piece.Id, "from_user_id": piece.AssigneeUserId})
                 changes[piece.Id] = member.Id
 
+        moved: dict[str, int] = {}
         if changes:
-            self.repository.update_task_assignees(changes)
-            for task_id in changes:
-                self.repository.mark_task_updated_by(task_id, actor.Id)
+            # 担当・実績の記録・付け替えの記録・最後に更新した人を1つのトランザクションで書く。
+            moved = self.repository.reassign_tasks_with_work(
+                changes,
+                changed_by_user_id=actor.Id,
+                source_by_task_id={
+                    task_id: ("colony_takeover" if task_id in takeovers else "colony_move") for task_id in changes
+                },
+            )
             # 担当者は iQUAVIS へ送らない項目なので、同期キューには入れない（reassign_task_subtree_assignee と同じ）。
+            # 実績は記録ごと移すのでタスクの合計は変わらない。実績の送信もしない（二重送信・取り残しを作らない）。
             self.tms.recompute_all_task_progress()
         return {
             "status": "ok",
@@ -869,6 +902,8 @@ class ColonyService:
             "taken": taken,
             "kept": kept,
             "home_user_id": home,
+            # 実績ごと付け替えたかけらと、移した実績（分）。
+            "took_over": [{"task_id": task_id, "actual_minutes": moved.get(task_id, 0)} for task_id in sorted(takeovers)],
         }
 
     # ---- お菓子を消す（2026-12-10 社長要望） ----

@@ -17,8 +17,14 @@ export interface Piece {
   timing: boolean;
 }
 
-/** 采配で担当を動かせるかけら。未着手で、実績が無く、タイマーで計っていないものだけ。 */
+/** 采配で、聞かずに担当を動かせるかけら。未着手で、実績が無く、タイマーで計っていないものだけ。 */
 export const pieceMovable = (p: Piece) => p.status === "NotStart" && p.actual <= 0 && !p.timing;
+/**
+ * 確かめたうえでなら実績ごと付け替えてよいかけら（2026-12-16 社長要望）。終わっていなくて、タイマーで計っていないもの。
+ * 実績の記録も新しい担当へ移る（サーバーの repository.reassign_tasks_with_work）。付け替えられるのは係長以上。
+ */
+export const pieceTakeable = (p: Piece) => !TERMINAL.has(p.status) && !p.timing;
+export const TAKEOVER_REFUSAL = "着手・実績のある仕事を付け替えられるのは係長以上です";
 
 /** 係長以上は誰のアリでも動かせる。一般は自分のアリだけ。 */
 export function canMoveAnt(assignOthers: boolean, actor: string, member: string) {
@@ -45,12 +51,13 @@ export function piecesToTake(
   member: string,
   pool: string | null,
   active: Set<string>,
+  takeOver = false,
 ): { pieces: Piece[]; reason: TakeReason | null } {
   const open = pieces.filter((p) => !TERMINAL.has(p.status));
   if (!open.length) return { pieces: [], reason: "finished" };
   const candidates = open.filter((p) => p.assignee !== member);
   if (!candidates.length) return { pieces: [], reason: "already" };
-  const movable = candidates.filter(pieceMovable);
+  const movable = candidates.filter(takeOver ? pieceTakeable : pieceMovable);
   if (open.length === 1) return movable.length ? { pieces: movable, reason: null } : { pieces: [], reason: "locked" };
   if (!movable.length) return { pieces: [], reason: "none" };
   const unclaimed = movable.filter((p) => p.assignee === pool || !active.has(p.assignee));
@@ -66,7 +73,26 @@ export function piecesToTake(
     if (better) busiest = own;
   }
   if (busiest.length < 2) return { pieces: [], reason: "full" };
-  return { pieces: [busiest[busiest.length - 1]], reason: null };
+  // 実績ごと付け替えるときも、その人の未着手のかけらがあればそちらを分ける（確認を出さずに済む方）。
+  const plain = busiest.filter(pieceMovable);
+  const pick = plain.length ? plain : busiest;
+  return { pieces: [pick[pick.length - 1]], reason: null };
+}
+
+/** まず未着手だけで決め、渡せなければ着手・実績のあるかけらも入れて決め直す（サーバーの pieces_to_take_or_over）。 */
+export function piecesToTakeOrOver(pieces: Piece[], member: string, pool: string | null, active: Set<string>) {
+  const result = piecesToTake(pieces, member, pool, active);
+  if (result.reason === "locked" || result.reason === "none" || result.reason === "full")
+    return piecesToTake(pieces, member, pool, active, true);
+  return result;
+}
+
+/** 実績ごと付け替える前に聞く文。サーバー（domain/colony.py の takeover_question）と同じ文面。 */
+export function takeoverQuestion(label: string, memberName: string, worked: Piece[], nameOf: (id: string) => string) {
+  const minutes = new Map<string, number>();
+  for (const p of worked) minutes.set(p.assignee, (minutes.get(p.assignee) ?? 0) + Math.max(0, p.actual));
+  const parts = [...minutes].map(([id, total]) => (total > 0 ? `${nameOf(id)}の実績${total}分` : `${nameOf(id)}の着手済みの仕事`));
+  return `${label}には${parts.join("と")}があります。実績ごと${memberName}に付け替えますか？`;
 }
 
 /** お菓子のまわりのアリを外へ離したとき、外すかけらと、着手済みで本人に残すかけらの数。 */
@@ -82,14 +108,13 @@ export function piecesToRelease(pieces: Piece[], member: string) {
 export function takeRefusal(reason: TakeReason, label: string, memberName: string, pieces: Piece[], nameOf: (id: string) => string) {
   if (reason === "finished") return `${label}はもう食べ終わっています`;
   if (reason === "already") return `${label}はもう${memberName}の担当です`;
+  // 着手・実績のあるかけらは確かめたうえで付け替える（2026-12-16）ので、ここで断るのはタイマーで計っているものだけ。
   if (reason === "locked") {
     const piece = pieces.find((p) => !TERMINAL.has(p.status));
     const holder = piece ? nameOf(piece.assignee) : "だれか";
-    if (piece?.timing) return `${label}は${holder}がタイマーで計っています。計測中の仕事は付け替えません`;
-    if (piece?.status === "NotStart") return `${label}には${holder}の実績があります。実績のある仕事は付け替えません`;
-    return `${label}は${holder}が着手しています。着手済みの仕事は付け替えません`;
+    return `${label}は${holder}がタイマーで計っています。計測中の仕事は付け替えません`;
   }
-  if (reason === "none") return `${label}に渡せる未着手のかけらがありません`;
+  if (reason === "none") return `${label}の残りのかけらはタイマーで計っている最中です。計測中の仕事は付け替えません`;
   return `${label}の残りのかけらは1人1つずつ担当しています。割ってかけらを増やしてください`;
 }
 
@@ -152,6 +177,8 @@ export interface AntMove {
 }
 export interface CrewContext {
   actor: string;
+  /** 着手・実績のある仕事を実績ごと付け替えられる（係長以上）。 */
+  takeOver: boolean;
   active: Set<string>;
   /** タイマーで計っているタスク。 */
   timing: Set<string>;
@@ -168,12 +195,15 @@ export type AntMovePlan =
       kept: number;
       home: string | null;
       taken: { id: string; from: string }[];
+      /** 実績ごと付け替えるかけら。空でなければ、送る前に「はい／いいえ」で確かめる（question がその文）。 */
+      worked: Piece[];
+      question: string | null;
     };
 
 /** アリを動かしたときに起きること。サーバーの ColonyService.move_ant と同じ順で判断する。 */
 export function planAntMove(index: CrewIndex, ctx: CrewContext, move: AntMove): AntMovePlan {
   const { member, from, to } = move;
-  if (from === to) return { ok: true, changes: {}, released: [], kept: 0, home: null, taken: [] };
+  if (from === to) return { ok: true, changes: {}, released: [], kept: 0, home: null, taken: [], worked: [], question: null };
   const label = (id: string) => `「${ctx.sweetName(id)}」`;
   const homeFor = (rootId: string) =>
     homeOf(member, [index.byId.get(rootId)?.CreatorUserId, index.topOf(rootId)?.AssigneeUserId, ctx.actor], ctx.active);
@@ -197,16 +227,23 @@ export function planAntMove(index: CrewIndex, ctx: CrewContext, move: AntMove): 
     kept = result.kept;
   }
   const taken: { id: string; from: string }[] = [];
+  let worked: Piece[] = [];
+  let question: string | null = null;
   if (to) {
     const pieces = sweetPieces(index, to, ctx.timing).map((p) => ({ ...p, assignee: changes[p.id] ?? p.assignee }));
-    const result = piecesToTake(pieces, member, homeFor(to), ctx.active);
+    const result = piecesToTakeOrOver(pieces, member, homeFor(to), ctx.active);
     if (result.reason) return { ok: false, reason: takeRefusal(result.reason, label(to), ctx.nameOf(member), pieces, ctx.nameOf) };
+    worked = result.pieces.filter((p) => !pieceMovable(p));
+    if (worked.length) {
+      if (!ctx.takeOver) return { ok: false, reason: TAKEOVER_REFUSAL };
+      question = takeoverQuestion(label(to), ctx.nameOf(member), worked, ctx.nameOf);
+    }
     for (const p of result.pieces) {
       taken.push({ id: p.id, from: p.assignee });
       changes[p.id] = member;
     }
   }
-  return { ok: true, changes, released, kept, home, taken };
+  return { ok: true, changes, released, kept, home, taken, worked, question };
 }
 
 /**
@@ -217,7 +254,13 @@ export function antMoveText(
   index: CrewIndex,
   ctx: CrewContext,
   move: AntMove,
-  result: { kept: number; home: string | null; taken: { id: string; from: string }[] },
+  result: {
+    kept: number;
+    home: string | null;
+    taken: { id: string; from: string }[];
+    /** 実績ごと付け替えたかけらと、移した実績（分）。 */
+    tookOver?: { id: string; minutes: number }[];
+  },
 ) {
   const who = ctx.nameOf(move.member);
   const kept = result.kept ? `（着手中の${result.kept}つは${who}のまま）` : "";
@@ -233,6 +276,11 @@ export function antMoveText(
   );
   const whole = sweetPieces(index, move.to, ctx.timing).filter((p) => !TERMINAL.has(p.status)).length === 1;
   const first = result.taken[0];
+  const moved = result.tookOver?.reduce((sum, t) => sum + t.minutes, 0) ?? 0;
+  if (result.tookOver?.length && whole && first)
+    return `${name}の担当を${ctx.nameOf(first.from)}から${who}に替えました（実績${moved}分も${who}へ移しました）`;
+  if (result.tookOver?.length && first && result.taken.length === 1)
+    return `${name}のかけらを1つ${ctx.nameOf(first.from)}から${who}へ移しました（実績${moved}分も一緒に）`;
   // まだ誰にも渡していないかけらでなく、誰かが持っていたかけらなら、誰からかを添える。
   const previous = first && first.from !== pool && ctx.active.has(first.from) ? ctx.nameOf(first.from) : null;
   if (whole) return previous ? `${name}の担当を${previous}から${who}に替えました` : `${name}を${who}の担当にしました`;

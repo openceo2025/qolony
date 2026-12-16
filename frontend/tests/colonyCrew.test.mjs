@@ -11,7 +11,11 @@ import {
   pieceMovable,
   piecesToRelease,
   piecesToTake,
+  piecesToTakeOrOver,
+  pieceTakeable,
   planAntMove,
+  takeoverQuestion,
+  TAKEOVER_REFUSAL,
   rosterAnts,
   sweetPieces,
 } from "../src/colony/crewRules.ts";
@@ -117,6 +121,7 @@ const task = (Id, fields = {}) => ({
 const names = { boss: "山田", chief: "田中", a: "鈴木", b: "高橋", c: "中村" };
 const context = (fields = {}) => ({
   actor: "chief",
+  takeOver: true,
   active: everyone,
   timing: new Set(),
   nameOf: (id) => names[id] ?? id,
@@ -195,10 +200,61 @@ test("別のお菓子へ移すときは、外すのと担当にするのが両�
   const plan = planAntMove(index, context(), move);
   assert.deepEqual(plan.changes, { p2: "c", sugar: "a" });
   assert.equal(antMoveText(index, context(), move, plan), "鈴木を「cake」から「sugar」へ移しました。「cake」の仕事は中村に戻ります（着手中の1つは鈴木のまま）");
-  const started = world([task("busy", { ParentTaskId: "area", AssigneeUserId: "b", Status: "DuringStart" })]);
-  const blocked = planAntMove(started, context(), { member: "a", from: "cake", to: "busy" });
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.reason, "「busy」は高橋が着手しています。着手済みの仕事は付け替えません");
+  assert.deepEqual(plan.worked, []);
+  assert.equal(plan.question, null);
+  // 落とした先が着手済みなら、外すのと合わせて「実績ごと付け替えますか？」を聞いてから動かす（2026-12-16）。
+  const started = world([task("busy", { ParentTaskId: "area", AssigneeUserId: "b", Status: "DuringStart", ActualManHour: 45 })]);
+  const asked = planAntMove(started, context(), { member: "a", from: "cake", to: "busy" });
+  assert.equal(asked.ok, true);
+  assert.deepEqual(asked.changes, { p2: "c", busy: "a" });
+  assert.equal(asked.question, "「busy」には高橋の実績45分があります。実績ごと鈴木に付け替えますか？");
+});
+
+// ---- 実績ごと付け替える（2026-12-16 社長要望）----
+
+test("着手・実績のあるかけらも、確かめたうえでなら付け替えられる（計測中・完了は除く）", () => {
+  assert.equal(pieceTakeable(piece("1", "a", { status: "DuringStart", actual: 90 })), true);
+  assert.equal(pieceTakeable(piece("1", "a", { actual: 15 })), true);
+  assert.equal(pieceTakeable(piece("1", "a", { status: "DuringStart", timing: true })), false);
+  assert.equal(pieceTakeable(piece("1", "a", { status: "Completion" })), false);
+  const worked = piecesToTakeOrOver([piece("1", "b", { status: "DuringStart", actual: 90 })], "a", "boss", everyone);
+  assert.deepEqual(ids(worked.pieces), ["1"]);
+  // 未着手が渡せるなら、そちらを聞かずに渡す。
+  const mixed = piecesToTakeOrOver([piece("1", "boss", { actual: 30 }), piece("2", "boss")], "a", "boss", everyone);
+  assert.deepEqual(ids(mixed.pieces), ["2"]);
+  assert.equal(piecesToTakeOrOver([piece("1", "b", { timing: true })], "a", "boss", everyone).reason, "locked");
+});
+
+test("実績のあるお菓子へアリを落とすと、送る前に誰の実績が何分あるかを聞く", () => {
+  const index = crewIndex([
+    task("area"),
+    task("solo", { ParentTaskId: "area", AssigneeUserId: "b", CreatorUserId: "boss", Status: "DuringStart", ActualManHour: 90 }),
+  ]);
+  const move = { member: "a", from: null, to: "solo" };
+  const plan = planAntMove(index, context(), move);
+  assert.equal(plan.ok, true);
+  assert.deepEqual(plan.changes, { solo: "a" });
+  assert.deepEqual(ids(plan.worked), ["solo"]);
+  assert.equal(plan.question, "「solo」には高橋の実績90分があります。実績ごと鈴木に付け替えますか？");
+  assert.equal(
+    antMoveText(index, context(), move, { ...plan, tookOver: [{ id: "solo", minutes: 90 }] }),
+    "「solo」の担当を高橋から鈴木に替えました（実績90分も鈴木へ移しました）",
+  );
+  // 一般（采配の権限なし）は、自分のアリでもほかの人の実績を引き取れない。
+  const member = planAntMove(index, context({ actor: "a", takeOver: false }), move);
+  assert.equal(member.ok, false);
+  assert.equal(member.reason, TAKEOVER_REFUSAL);
+});
+
+test("聞く文は、人ごとに実績を足し、実績0の着手は「着手済みの仕事」と書く（サーバーと同じ文面）", () => {
+  const nameOf = (id) => names[id] ?? id;
+  const text = takeoverQuestion(
+    "「設計」",
+    "鈴木",
+    [piece("1", "b", { actual: 30 }), piece("2", "b", { actual: 15 }), piece("3", "c", { status: "DuringStart" })],
+    nameOf,
+  );
+  assert.equal(text, "「設計」には高橋の実績45分と中村の着手済みの仕事があります。実績ごと鈴木に付け替えますか？");
 });
 
 test("着手しているアリはつまめない理由を出し、もとのお菓子に戻したら何もしない", () => {

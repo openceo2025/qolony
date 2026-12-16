@@ -4,9 +4,9 @@ from datetime import date, datetime
 
 import pytest
 
-from app.tms_core.db.models import Task
+from app.tms_core.db.models import DailyTaskActual, IQuavisSyncJob, RawWorklog, Task, TimerSession
 from app.tms_core.db.repository import NewTaskInput
-from app.tms_core.domain.colony import ColonyPermissionError
+from app.tms_core.domain.colony import ColonyPermissionError, TakeoverConfirmationNeeded
 from app.tms_core.services.colony import ColonyService, FrameInput, Keep, SpotInput
 from app.tms_core.services.core import UserInputError
 
@@ -563,6 +563,118 @@ def test_ants_cannot_be_dropped_on_an_area_itself(tmp_path) -> None:
     _crumb(colony, ids["top"], area_id, (500, 100))
     with pytest.raises(UserInputError, match="エリアには落とせません"):
         colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=area_id)
+
+
+def _work(repository, user_id: str, task_id: str, day: date, minutes: int) -> None:
+    """タイマーで計った実績（RawWorklogs）と、その日の実績（DailyTaskActuals）とタスクの実績を作る。"""
+    start = datetime(day.year, day.month, day.day, 9, 0)
+    repository.add_raw_worklog(
+        user_id=user_id,
+        task_id=task_id,
+        start_at=start,
+        end_at=start.replace(hour=9 + minutes // 60, minute=minutes % 60),
+        duration_seconds=minutes * 60,
+        is_ojt=False,
+        teacher_user_id=None,
+        source_timer_id=None,
+    )
+    repository.upsert_daily_task_actual(
+        project_id=repository.get_task(task_id).ProjectId,
+        user_id=user_id,
+        task_id=task_id,
+        work_date=day,
+        timer_minutes=minutes,
+        distributed_minutes=0,
+    )
+    with repository._session() as session:
+        total = sum(
+            row.TotalMinutes for row in session.query(DailyTaskActual).filter(DailyTaskActual.TaskId == task_id)
+        )
+        task = session.get(Task, task_id)
+        task.ActualManHour = int(total)
+        task.Status = "DuringStart"
+
+
+def _work_owners(repository, task_id: str) -> tuple[set[str], dict[str, float]]:
+    with repository._session() as session:
+        raw = {row.UserId for row in session.query(RawWorklog).filter(RawWorklog.TaskId == task_id)}
+        daily: dict[str, float] = {}
+        for row in session.query(DailyTaskActual).filter(DailyTaskActual.TaskId == task_id):
+            daily[row.UserId] = daily.get(row.UserId, 0.0) + row.TotalMinutes
+        return raw, daily
+
+
+def _sync_jobs(repository) -> int:
+    with repository._session() as session:
+        return session.query(IQuavisSyncJob).count()
+
+
+def test_dropping_an_ant_on_a_worked_sweet_asks_then_takes_it_over_with_its_actuals(tmp_path) -> None:
+    """2026-12-16 社長指摘: 実績のあるお菓子に別のアリを落とすとエラーになった。確かめてから実績ごと付け替える。"""
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    crumb = _crumb(colony, ids["top"], area_id, (500, 100))
+    colony.move_ant(ids["top"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb)
+    _work(repository, ids["worker"], crumb, date(2026, 11, 18), 60)
+    _work(repository, ids["worker"], crumb, date(2026, 11, 19), 30)
+    # 付け替える先の人にも同じ日の行があれば足し合わせる（日・人・タスクで1行）。
+    _work(repository, ids["other"], crumb, date(2026, 11, 19), 15)
+    jobs = _sync_jobs(repository)
+
+    # 「はい」を押す前は何も変えずに聞き返す。
+    with pytest.raises(TakeoverConfirmationNeeded) as asked:
+        colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=crumb)
+    assert "workerの実績105分" in asked.value.question and "実績ごとotherに付け替えますか" in asked.value.question
+    assert asked.value.items == [{"task_id": crumb, "from_user_id": ids["worker"], "actual_minutes": 105}]
+    assert _owner(repository, crumb) == ids["worker"]
+
+    result = colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=crumb, take_over=True)
+    assert _owner(repository, crumb) == ids["other"]
+    assert result["took_over"] == [{"task_id": crumb, "actual_minutes": 105}]
+    raw, daily = _work_owners(repository, crumb)
+    assert raw == {ids["other"]}
+    assert daily == {ids["other"]: 105.0}
+    # タスクの実績の合計と状態は変わらない。iQUAVIS へ送るものも増えない（二重送信しない）。
+    task = repository.get_task(crumb)
+    assert task.ActualManHour == 105 and task.Status == "DuringStart"
+    assert _sync_jobs(repository) == jobs
+    # 誰が・いつ・誰から誰へ・実績何分を移したかが残る。
+    changes = service.task_assignee_changes(crumb)
+    assert [(c["FromUserId"], c["ToUserId"], c["ActualMinutes"], c["Source"]) for c in changes] == [
+        (ids["top"], ids["worker"], 0, "colony_move"),
+        (ids["worker"], ids["other"], 105, "colony_takeover"),
+    ]
+    assert changes[-1]["ChangedByUserId"] == ids["top"]
+
+
+def test_only_chiefs_and_up_take_over_worked_sweets_and_timed_ones_stay(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 600, 300))
+    crumb = _crumb(colony, ids["top"], area_id, (500, 100))
+    _work(repository, ids["top"], crumb, date(2026, 11, 18), 40)
+    # 一般は自分のアリでも、ほかの人の実績を引き取れない。
+    with pytest.raises(ColonyPermissionError, match="係長以上"):
+        colony.move_ant(ids["worker"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb, take_over=True)
+    colony.set_role(ids["top"], ids["mentor"], "chief")
+    colony.move_ant(ids["mentor"], ids["worker"], from_sweet_id=None, to_sweet_id=crumb, take_over=True)
+    assert _owner(repository, crumb) == ids["worker"]
+    # 計測中は「はい」でも付け替えない。
+    repository.start_timer(ids["worker"], crumb, datetime(2026, 11, 20, 9, 0), False, None)
+    with pytest.raises(UserInputError, match="タイマーで計っています"):
+        colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=crumb, take_over=True)
+    assert _owner(repository, crumb) == ids["worker"]
+
+
+def test_a_split_sweet_hands_out_not_started_pieces_before_asking(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    area_id = _area(colony, ids["top"], "エリア", (400, 0, 400, 300))
+    sugar = _crumb(colony, ids["top"], area_id, (500, 100), size=1)
+    started, waiting = _pieces(repository, sugar, [ids["worker"], ids["worker"]], ids["top"])
+    _work(repository, ids["worker"], started, date(2026, 11, 18), 30)
+    # worker が2つ持つので、未着手のほうを聞かずに分ける。
+    result = colony.move_ant(ids["top"], ids["other"], from_sweet_id=None, to_sweet_id=sugar)
+    assert _owner(repository, waiting) == ids["other"] and _owner(repository, started) == ids["worker"]
+    assert result["took_over"] == []
 
 
 # ---- 板チョコより大きいお菓子・お菓子を消す（2026-12-10）----

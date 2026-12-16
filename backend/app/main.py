@@ -22,7 +22,7 @@ from app.change_feed import FEED, DayChangeWatch, ExternalWriteWatch, TaskViewCa
 from app.db_files import describe, list_db_files, normalize_db_name, write_choice
 from app.runtime import Runtime, build_runtime
 from app.iquavis.sync import IquavisConflictPermissionError, IquavisConflictStaleError
-from app.tms_core.domain.colony import ColonyPermissionError
+from app.tms_core.domain.colony import ColonyPermissionError, TakeoverConfirmationNeeded
 from app.tms_core.services.colony import FrameInput, Keep, SpotInput
 from app.tms_core.services.core import UserInputError, task_revision
 
@@ -454,6 +454,8 @@ class ColonyAntMoveBody(BaseModel):
     member_user_id: str
     from_sweet_id: str | None = None
     to_sweet_id: str | None = None
+    # 着手・実績のある仕事を実績ごと付け替える（画面の確認で「はい」を押した）。
+    take_over: bool = False
 
 
 class TaskCreateBody(BaseModel):
@@ -718,6 +720,16 @@ async def _handle_colony_permission(request: Request, exc: ColonyPermissionError
     detail = str(exc)
     logger.info("colony permission: %s %s -> %s", request.method, request.url.path, detail)
     return JSONResponse(status_code=403, content={"detail": detail, "code": "colony_permission"})
+
+
+@app.exception_handler(TakeoverConfirmationNeeded)
+async def _handle_takeover_confirmation(request: Request, exc: TakeoverConfirmationNeeded):  # type: ignore[override]
+    # 着手・実績のある仕事を実績ごと付け替える前の確認。画面は「はい」で take_over を付けて送り直す。
+    logger.info("colony takeover needs confirmation: %s %s -> %s", request.method, request.url.path, exc.question)
+    return JSONResponse(
+        status_code=409,
+        content={"detail": exc.question, "code": "takeover_confirm", "takeover": exc.items},
+    )
 
 
 @app.exception_handler(TaskConflictError)
@@ -1206,6 +1218,13 @@ def get_task_estimate_changes(task_id: str) -> dict[str, Any]:
     """見積を直した記録。見積は WBS と同じく誰でも見られるので、記録も誰でも読める。"""
     rt = get_runtime()
     return {"TaskId": task_id, "Changes": to_jsonable(rt.service.task_estimate_changes(task_id))}
+
+
+@app.get("/api/tasks/{task_id}/assignee-changes")
+def get_task_assignee_changes(task_id: str) -> dict[str, Any]:
+    """巣の外で担当を替えた記録。担当は WBS と同じく誰でも見られるので、記録も誰でも読める。"""
+    rt = get_runtime()
+    return {"TaskId": task_id, "Changes": to_jsonable(rt.service.task_assignee_changes(task_id))}
 
 
 @app.post("/api/tasks/{task_id}/assignment")
@@ -1832,6 +1851,7 @@ def move_colony_ant(body: ColonyAntMoveBody) -> dict[str, Any]:
             body.member_user_id,
             from_sweet_id=body.from_sweet_id,
             to_sweet_id=body.to_sweet_id,
+            take_over=body.take_over,
         )
 
 

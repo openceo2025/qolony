@@ -5,10 +5,14 @@ from __future__ import annotations
 from app.tms_core.domain.colony import (
     Piece,
     can_move_ant,
+    can_take_over,
     home_of,
     piece_movable,
+    piece_takeable,
     pieces_to_release,
     pieces_to_take,
+    pieces_to_take_or_over,
+    takeover_question,
 )
 
 ACTIVE = {"boss", "a", "b", "c", "me"}
@@ -101,3 +105,50 @@ def test_release_keeps_started_pieces_with_the_person() -> None:
     assert reason == "locked" and kept == 1
     _, _, reason = pieces_to_release([piece("1", "b")], member_id="a")
     assert reason == "nothing"
+
+
+# ---- 実績ごと付け替える（2026-12-16 社長要望）----
+
+
+def test_started_or_worked_pieces_can_be_taken_over_but_not_timed_or_finished_ones() -> None:
+    assert piece_takeable(piece("x", "a", "DuringStart", actual=90))
+    assert piece_takeable(piece("x", "a", actual=30))
+    assert not piece_takeable(piece("x", "a", "DuringStart", timing=True))
+    assert not piece_takeable(piece("x", "a", "Completion"))
+    assert not piece_takeable(piece("x", "a", "Abort"))
+    assert can_take_over("chief") and can_take_over("president")
+    assert not can_take_over("member")
+
+
+def test_a_worked_sweet_is_offered_for_take_over_instead_of_refused() -> None:
+    worked = [piece("r", "a", "DuringStart", actual=90)]
+    taken, reason = pieces_to_take_or_over(worked, member_id="b", pool_id="boss", active_ids=ACTIVE)
+    assert reason is None and ids(taken) == ["r"]
+    # 計測中は付け替えない。
+    _, reason = pieces_to_take_or_over(
+        [piece("r", "a", "DuringStart", timing=True)], member_id="b", pool_id="boss", active_ids=ACTIVE
+    )
+    assert reason == "locked"
+
+
+def test_not_started_pieces_are_still_handed_out_first_without_asking() -> None:
+    pieces = [piece("1", "boss", "DuringStart", actual=30), piece("2", "boss")]
+    taken, reason = pieces_to_take_or_over(pieces, member_id="b", pool_id="boss", active_ids=ACTIVE)
+    assert reason is None and ids(taken) == ["2"]
+    # 未着手が無いときだけ、着手済みも入れて決め直す。持っている人が2つ以上なら、その人の未着手を先に分ける。
+    pieces = [piece("1", "a", "DuringStart", actual=30), piece("2", "b", "DuringStart")]
+    taken, reason = pieces_to_take_or_over(pieces, member_id="c", pool_id="boss", active_ids=ACTIVE)
+    assert reason == "full"
+    pieces = [piece("1", "a"), piece("2", "a", "DuringStart", actual=10), piece("3", "b", "DuringStart")]
+    taken, reason = pieces_to_take(pieces, member_id="c", pool_id="boss", active_ids=ACTIVE, take_over=True)
+    assert reason is None and ids(taken) == ["1"]
+
+
+def test_take_over_question_names_who_loses_how_many_minutes() -> None:
+    names = {"a": "山田", "b": "鈴木"}.get
+    text = takeover_question("「設計」", "中村", [piece("1", "a", "DuringStart", actual=90)], names)
+    assert text == "「設計」には山田の実績90分があります。実績ごと中村に付け替えますか？"
+    text = takeover_question(
+        "「設計」", "中村", [piece("1", "a", actual=30), piece("2", "a", actual=15), piece("3", "b", "DuringStart")], names
+    )
+    assert text == "「設計」には山田の実績45分と鈴木の着手済みの仕事があります。実績ごと中村に付け替えますか？"

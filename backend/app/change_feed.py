@@ -47,6 +47,8 @@ TABLE_TOPICS: dict[str, tuple[str, ...]] = {
     "Tasks": ("tasks",),
     # 見積を直した記録。必ず Tasks と同時に書くので、知らせはタスクと同じ。
     "TaskEstimateChanges": ("tasks",),
+    # 担当を替えた記録。必ず Tasks と同時に書く。
+    "TaskAssigneeChanges": ("tasks",),
     # 担当者名はタスク一覧にも出る。役職は巣にも出る。
     "Users": ("tasks", "members", "colony", "meta"),
     "MemberProfiles": ("members",),

@@ -29,6 +29,7 @@ from .models import (
     Project,
     RawWorklog,
     Task,
+    TaskAssigneeChange,
     TaskEstimateChange,
     TimerSession,
     User,
@@ -1497,6 +1498,91 @@ class TmsRepository:
                 for task in session.scalars(select(Task).where(Task.Id.in_(chunk))).all():
                     task.AssigneeUserId = assignee_by_task_id[task.Id]
 
+    def reassign_tasks_with_work(
+        self,
+        assignee_by_task_id: dict[str, str],
+        *,
+        changed_by_user_id: str | None,
+        source_by_task_id: dict[str, str],
+    ) -> dict[str, int]:
+        """担当を替え、そのタスクの実績の記録も新しい担当へ移し、替えた記録を残す（巣の外の采配、2026-12-16）。
+
+        1つのトランザクションで書く（担当だけ替わって実績や記録が残る、を作らない）。
+        移すのは RawWorklogs と DailyTaskActuals（実績の元）。TimerSessions は出勤の記録として押した人に残す。
+        同じ日の行が新しい担当にもあれば足し合わせる（日・人・タスクで1行の決まり）。タスクの実績の合計は変わらない。
+        返り値はタスクごとの、替えたときの実績（分）。
+        """
+        if not assignee_by_task_id:
+            return {}
+        moved: dict[str, int] = {}
+        now = datetime.now()
+        with self._session() as session:
+            editor = changed_by_user_id if changed_by_user_id and session.get(User, changed_by_user_id) else None
+            for task_id, new_user_id in assignee_by_task_id.items():
+                task = session.get(Task, task_id)
+                if task is None:
+                    raise ValueError("task not found")
+                old_user_id = task.AssigneeUserId
+                if old_user_id == new_user_id:
+                    continue
+                session.execute(
+                    update(RawWorklog)
+                    .where(and_(RawWorklog.TaskId == task_id, RawWorklog.UserId != new_user_id))
+                    .values(UserId=new_user_id)
+                )
+                kept = {
+                    row.WorkDate: row
+                    for row in session.scalars(
+                        select(DailyTaskActual).where(
+                            and_(DailyTaskActual.TaskId == task_id, DailyTaskActual.UserId == new_user_id)
+                        )
+                    ).all()
+                }
+                others = session.scalars(
+                    select(DailyTaskActual).where(
+                        and_(DailyTaskActual.TaskId == task_id, DailyTaskActual.UserId != new_user_id)
+                    )
+                ).all()
+                for row in others:
+                    target = kept.get(row.WorkDate)
+                    if target is None:
+                        row.UserId = new_user_id
+                        kept[row.WorkDate] = row
+                        continue
+                    target.TimerMinutes = float(target.TimerMinutes) + float(row.TimerMinutes)
+                    target.DistributedMinutes = float(target.DistributedMinutes) + float(row.DistributedMinutes)
+                    target.TotalMinutes = float(target.TotalMinutes) + float(row.TotalMinutes)
+                    session.delete(row)
+                session.flush()
+                task.AssigneeUserId = new_user_id
+                if editor:
+                    task.UpdatedByUserId = editor
+                minutes = max(0, int(task.ActualManHour or 0))
+                moved[task_id] = minutes
+                session.add(
+                    TaskAssigneeChange(
+                        Id=str(uuid4()),
+                        TaskId=task_id,
+                        ChangedByUserId=editor,
+                        ChangedAt=now,
+                        FromUserId=old_user_id,
+                        ToUserId=new_user_id,
+                        ActualMinutes=minutes,
+                        Source=source_by_task_id.get(task_id, "colony_move"),
+                    )
+                )
+        return moved
+
+    def list_task_assignee_changes(self, task_id: str) -> list[TaskAssigneeChange]:
+        """担当を替えた記録。古い順。"""
+        with self._session() as session:
+            stmt = (
+                select(TaskAssigneeChange)
+                .where(TaskAssigneeChange.TaskId == task_id)
+                .order_by(TaskAssigneeChange.ChangedAt, TaskAssigneeChange.Id)
+            )
+            return list(session.scalars(stmt).all())
+
     def mark_task_updated_by(self, task_id: str, user_id: str | None) -> None:
         """最後にこのタスクを変更した人を記録する。競合相手を伝えるために使う。"""
         if not user_id:
@@ -1820,7 +1906,14 @@ class TmsRepository:
                         raise ValueError("task has work records")
             for offset in range(0, len(task_ids), 900):
                 chunk = task_ids[offset : offset + 900]
-                for model in (ColonyPlacement, DailyProgressSnapshot, IQuavisTaskBaseline, IQuavisSyncJob):
+                for model in (
+                    ColonyPlacement,
+                    DailyProgressSnapshot,
+                    IQuavisTaskBaseline,
+                    IQuavisSyncJob,
+                    TaskEstimateChange,
+                    TaskAssigneeChange,
+                ):
                     session.query(model).filter(model.TaskId.in_(chunk)).delete(synchronize_session=False)
                 # ほかのタスクの「防いだ手戻り」の参照は外す（タスクは残す）。
                 session.query(Task).filter(Task.PreventedByTaskId.in_(chunk)).update(

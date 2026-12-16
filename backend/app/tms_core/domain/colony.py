@@ -44,6 +44,18 @@ class ColonyPermissionError(ValueError):
     """役職が足りない操作。API では 403 として返す。"""
 
 
+class TakeoverConfirmationNeeded(ValueError):
+    """実績・着手のある仕事を、実績ごと別の人へ付け替える前の確認（2026-12-16 社長要望）。API では 409 として返す。
+
+    画面は「はい／いいえ」を出し、はいのときだけ take_over を付けて送り直す。
+    """
+
+    def __init__(self, question: str, items: list[dict[str, object]]):
+        super().__init__(question)
+        self.question = question
+        self.items = items
+
+
 def normalize_role(role: str | None) -> str:
     value = (role or "").strip().lower()
     return value if value in ROLES else "member"
@@ -252,8 +264,12 @@ def layout_problem(
 # 巣のまわりのアリ（在籍者全員）をお菓子へ落とすと担当になる。お菓子のまわりのアリをつまんで外へ離すと外れる。
 # 別のお菓子へ離すと付け替え（元から外して、落とした先の担当にする）。
 # 担当者は必須なので「担当なし」は作らない。外した仕事は「戻す人」（home_of）が持つ。
-# 動かすのは未着手・実績0・計測中でないかけらだけ。着手済みの仕事は采配で勝手に付け替えない
-# （実績と担当の対応が崩れる。どうしても替えるときはタスク詳細・WBS の担当変更を使う）。
+# 聞かずに動かすのは未着手・実績0・計測中でないかけらだけ。
+# 2026-12-16 社長要望: 着手・実績のあるかけらも、アリを落とせば「実績ごと」新しい人へ付け替えられる。
+# ただし「はい／いいえ」で確かめてから（TakeoverConfirmationNeeded）。実績の記録（RawWorklogs / DailyTaskActuals）も
+# 新しい人へ移すので、タスクの実績の合計は変わらない（iQUAVIS へ送る実績も変わらない）。付け替えられるのは係長以上
+# （采配の権限。一般は自分のアリで未着手の仕事を引き受けるだけ）。計測中・完了・中止は付け替えない。
+# 外す（お菓子の外へ離す）ときは、今までどおり未着手だけ（戻す先の人に実績を押しつけない）。
 # frontend/src/colony/crewRules.ts に同じ決まりがある（ドラッグ中の手がかりと、返事を待たずに描くため）。
 
 TERMINAL_STATUSES: frozenset[str] = frozenset({"Completion", "Abort"})
@@ -275,6 +291,16 @@ def piece_movable(piece: Piece) -> bool:
     return piece.Status == "NotStart" and piece.ActualMinutes <= 0 and not piece.Timing
 
 
+def piece_takeable(piece: Piece) -> bool:
+    """確かめたうえでなら実績ごと付け替えてよいかけら。終わっていなくて、タイマーで計っていないもの。"""
+    return piece.Status not in TERMINAL_STATUSES and not piece.Timing
+
+
+def can_take_over(role: str | None) -> bool:
+    """実績・着手のある仕事を実績ごと付け替えられるのは、采配の権限を持つ係長以上。"""
+    return role_rank(role) >= role_rank("chief")
+
+
 def can_move_ant(role: str | None, *, actor_id: str, member_id: str) -> bool:
     """係長以上は誰のアリでも動かせる。一般は自分のアリだけ（未着手の仕事を自分で引き受ける・戻す）。"""
     return role_rank(role) >= role_rank("chief") or actor_id == member_id
@@ -289,15 +315,21 @@ def home_of(member_id: str, candidates: Iterable[str | None], active_ids: set[st
 
 
 def pieces_to_take(
-    pieces: list[Piece], *, member_id: str, pool_id: str | None, active_ids: set[str]
+    pieces: list[Piece],
+    *,
+    member_id: str,
+    pool_id: str | None,
+    active_ids: set[str],
+    take_over: bool = False,
 ) -> tuple[list[Piece], str | None]:
     """アリをお菓子へ落としたとき、その人に渡すかけら。渡せなければ理由のコードを返す。
 
     - 残りのかけらが1つ（割っていない）なら、それを渡す（前の担当から替わる）。
     - 2つ以上なら、まだ誰にも渡していないかけら（戻す人 pool_id か、外したメンバーが持っている）を全部渡す。
     - 全部渡し済みなら、いちばん多く（2つ以上）持っている人から1つ（その人の WBS 順で最後のもの）を分けてもらう。
+    take_over = 着手・実績のあるかけらも候補に入れる（実績ごと付け替え。呼ぶ側が確認を取る）。
     理由のコード: finished = 食べ終わっている / already = もう全部その人の担当 /
-    locked = 残り1つが着手済みなど / none = 渡せる未着手のかけらが無い / full = みんな1つずつ持っている
+    locked = 残り1つが渡せない / none = 渡せるかけらが無い / full = みんな1つずつ持っている
     """
     open_pieces = [piece for piece in pieces if piece.Status not in TERMINAL_STATUSES]
     if not open_pieces:
@@ -305,7 +337,7 @@ def pieces_to_take(
     candidates = [piece for piece in open_pieces if piece.AssigneeUserId != member_id]
     if not candidates:
         return [], "already"
-    movable = [piece for piece in candidates if piece_movable(piece)]
+    movable = [piece for piece in candidates if (piece_takeable if take_over else piece_movable)(piece)]
     if len(open_pieces) == 1:
         return (movable, None) if movable else ([], "locked")
     if not movable:
@@ -323,7 +355,34 @@ def pieces_to_take(
     busiest = max(held.values(), key=lambda own: (len(own), order[own[-1].Id]))
     if len(busiest) < 2:
         return [], "full"
-    return [busiest[-1]], None
+    # 実績ごと付け替えるときも、その人の未着手のかけらがあればそちらを分ける（確認を出さずに済む方）。
+    plain = [piece for piece in busiest if piece_movable(piece)]
+    return [(plain or busiest)[-1]], None
+
+
+def pieces_to_take_or_over(
+    pieces: list[Piece], *, member_id: str, pool_id: str | None, active_ids: set[str]
+) -> tuple[list[Piece], str | None]:
+    """まず未着手だけで渡すかけらを決め、渡せなければ着手・実績のあるかけらも入れて決め直す。
+
+    返したかけらに piece_movable でないもの（着手・実績あり）が混じっていれば、呼ぶ側が実績ごと付け替えてよいか確かめる。
+    """
+    chosen, reason = pieces_to_take(pieces, member_id=member_id, pool_id=pool_id, active_ids=active_ids)
+    if reason in ("locked", "none", "full"):
+        return pieces_to_take(pieces, member_id=member_id, pool_id=pool_id, active_ids=active_ids, take_over=True)
+    return chosen, reason
+
+
+def takeover_question(label: str, member_name: str, worked: list[Piece], name_of) -> str:
+    """実績ごと付け替える前に聞く文。frontend/src/colony/crewRules.ts の takeoverQuestion と同じ文面。"""
+    minutes: dict[str, int] = {}
+    for piece in worked:
+        minutes[piece.AssigneeUserId] = minutes.get(piece.AssigneeUserId, 0) + max(0, piece.ActualMinutes)
+    parts = [
+        f"{name_of(user_id)}の実績{total}分" if total > 0 else f"{name_of(user_id)}の着手済みの仕事"
+        for user_id, total in minutes.items()
+    ]
+    return f"{label}には{'と'.join(parts)}があります。実績ごと{member_name}に付け替えますか？"
 
 
 def pieces_to_release(pieces: list[Piece], *, member_id: str) -> tuple[list[Piece], int, str | None]:

@@ -638,6 +638,8 @@ export interface ColonyAntMoveResult {
   /** 着手済みなどで本人に残したかけらの数。 */
   kept: number;
   home_user_id: string | null;
+  /** 実績ごと付け替えたかけらと、新しい担当へ移した実績（分）。古いサーバーでは無い。 */
+  took_over?: { task_id: string; actual_minutes: number }[];
 }
 /** いま画面に見えている位置。自動で並んでいたものを固め、置いたもの以外が跳ねないようにする。 */
 export interface ColonyKeep {

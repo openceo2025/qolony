@@ -435,6 +435,38 @@ class TaskEstimateChange(Base):
     Source: Mapped[str] = mapped_column(String(32), nullable=False, default="edit", server_default="edit")
 
 
+class TaskAssigneeChange(Base):
+    """巣の外でアリを動かして担当を替えた記録（2026-12-16 社長要望）。誰が・いつ・誰から誰へ・実績何分を移したか。
+
+    着手・実績のある仕事は「はい」で確かめてから、実績の記録（RawWorklogs / DailyTaskActuals）ごと新しい担当へ移す。
+    ActualMinutes は替えたときのタスクの実績（分）。実績ごと付け替えたときだけ Source が colony_takeover。
+    """
+
+    __tablename__ = "TaskAssigneeChanges"
+
+    Id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    TaskId: Mapped[str] = mapped_column(
+        String(36), ForeignKey("Tasks.Id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    ChangedByUserId: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("Users.Id", ondelete="SET NULL"), nullable=True
+    )
+    ChangedAt: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False, server_default=func.now()
+    )
+    FromUserId: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("Users.Id", ondelete="SET NULL"), nullable=True
+    )
+    ToUserId: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("Users.Id", ondelete="SET NULL"), nullable=True
+    )
+    ActualMinutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # colony_move（未着手のかけらを動かした）/ colony_takeover（着手・実績ごと付け替えた）
+    Source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="colony_move", server_default="colony_move"
+    )
+
+
 PolicyText = Text
 
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import { Icon } from "../colony/Icon";
 import { candy } from "../colony/art";
 import { areaProblem, clampInto, erasedMessage } from "../colony/groundEdit";
@@ -164,6 +164,8 @@ type Overlay =
   | { kind: "dig"; parent: string }
   /** お菓子を消す前の「消しますか？」。pieces = 一緒に消えるかけらの数。 */
   | { kind: "delete"; task: string; label: string; pieces: number; screen: Point }
+  /** 着手・実績のあるお菓子へアリを落としたときの「実績ごと付け替えますか？」（2026-12-16 社長要望）。 */
+  | { kind: "takeover"; move: AntMove; question: string; screen: Point }
   | null;
 /** 落としたばかりのお菓子。保存が返ってきて実物が地図に出るまで、落とした場所にそのまま描く。 */
 interface DraftSweet {
@@ -647,7 +649,16 @@ export function ColonyView(props: Props) {
         targets.set(
           food.id,
           plan.ok
-            ? { ok: true, text: from ? "ここへ移す" : plan.taken.length > 1 ? `かけら${plan.taken.length}つを担当` : "担当にする" }
+            ? {
+                ok: true,
+                text: plan.worked.length
+                  ? "実績ごと付け替える（確かめます）"
+                  : from
+                    ? "ここへ移す"
+                    : plan.taken.length > 1
+                      ? `かけら${plan.taken.length}つを担当`
+                      : "担当にする",
+              }
             : { ok: false, text: plan.reason },
         );
       }
@@ -806,6 +817,7 @@ export function ColonyView(props: Props) {
   function crewContext(): CrewContext {
     return {
       actor,
+      takeOver: !!permissions?.AssignOthers,
       active: new Set(activeUsers.map((u) => u.Id)),
       timing: new Set(timer ? [timer.TaskId] : []),
       nameOf,
@@ -816,7 +828,7 @@ export function ColonyView(props: Props) {
    * アリを動かす（担当にする・外す・付け替え）。聞かずにすぐ描き（新しい担当のアリがお菓子のまわりで待つ）、
    * 保存が通らなければ元に戻して理由を出す。渡すかけらの最終判断はサーバー（ColonyService.move_ant）。
    */
-  async function moveAnt(move: AntMove) {
+  async function moveAnt(move: AntMove, takeOver = false) {
     const index = crew;
     const ctx = crewContext();
     const plan = planAntMove(index, ctx, move);
@@ -825,6 +837,11 @@ export function ColonyView(props: Props) {
       return;
     }
     if (!Object.keys(plan.changes).length) return;
+    // 着手・実績のあるかけらは、描く前に「はい／いいえ」で確かめる。いいえなら何も変えない。
+    if (plan.question && !takeOver) {
+      askTakeover(move, plan.question);
+      return;
+    }
     setCrewOverlay((current) => ({ ...current, ...plan.changes }));
     const forget = (changes: Record<string, string>) =>
       setCrewOverlay((current) => {
@@ -833,7 +850,7 @@ export function ColonyView(props: Props) {
         return next;
       });
     try {
-      const result = await api.colonyMoveAnt(actor, move.member, move.from, move.to);
+      const result = await api.colonyMoveAnt(actor, move.member, move.from, move.to, takeOver);
       const actual = Object.fromEntries(result.changes.map((c) => [c.task_id, c.to_user_id]));
       // サーバーが実際に替えた分で描き直す（その間にほかの人が動かしていれば、予想と違うことがある）。
       forget(Object.fromEntries(Object.entries(plan.changes).filter(([id]) => !(id in actual))));
@@ -843,6 +860,7 @@ export function ColonyView(props: Props) {
           kept: result.kept,
           home: result.home_user_id,
           taken: result.taken.map((t) => ({ id: t.task_id, from: t.from_user_id })),
+          tookOver: (result.took_over ?? []).map((t) => ({ id: t.task_id, minutes: t.actual_minutes })),
         }),
       );
       props.onRefresh();
@@ -850,8 +868,20 @@ export function ColonyView(props: Props) {
       window.setTimeout(() => forget(actual), 15000);
     } catch (error) {
       forget(plan.changes);
+      // 画面の写しが古く、サーバーで初めて着手・実績が分かったときも、同じ確認を出す。
+      if (error instanceof ApiError && error.code === "takeover_confirm" && !takeOver) {
+        askTakeover(move, error.message);
+        return;
+      }
       say(error instanceof Error ? error.message : String(error), true);
     }
+  }
+  function askTakeover(move: AntMove, question: string) {
+    const food = move.to ? world.foods.find((f) => f.id === move.to) : undefined;
+    const rect = canvas.current?.getBoundingClientRect();
+    const at = food ? scene.current?.screenAt(positionAt(food, Date.now())) : undefined;
+    const screen = keepInside(at ?? { x: (rect?.width ?? 600) / 2, y: (rect?.height ?? 400) / 3 }, 150);
+    setOverlay({ kind: "takeover", move, question, screen });
   }
 
   useEffect(() => {
@@ -1591,6 +1621,34 @@ export function ColonyView(props: Props) {
               </button>
               <button type="button" className="tool-btn" onClick={() => setOverlay(null)}>
                 やめる
+              </button>
+            </div>
+          </div>
+        )}
+        {overlay?.kind === "takeover" && (
+          <div
+            className="floating-form delete-confirm"
+            role="alertdialog"
+            aria-label="実績ごと付け替える"
+            style={{ left: overlay.screen.x, top: overlay.screen.y } as CSSProperties}
+          >
+            <p>{overlay.question}</p>
+            <small>はいを押すと、担当と実績の記録が新しい人に替わります（タスクの実績の合計は変わりません）。</small>
+            <div className="actions">
+              <button
+                type="button"
+                className="tool-btn danger"
+                autoFocus
+                onClick={() => {
+                  const move = overlay.move;
+                  setOverlay(null);
+                  void moveAnt(move, true);
+                }}
+              >
+                はい
+              </button>
+              <button type="button" className="tool-btn" onClick={() => setOverlay(null)}>
+                いいえ
               </button>
             </div>
           </div>

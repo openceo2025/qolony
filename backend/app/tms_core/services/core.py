@@ -1514,6 +1514,26 @@ class TmsService:
             for change in self.repository.list_task_estimate_changes(task_id)
         ]
 
+    def task_assignee_changes(self, task_id: str) -> list[dict[str, Any]]:
+        """巣の外で担当を替えた記録（古い順）。誰が・いつ・誰から誰へ・実績何分を移したか。"""
+        if self.repository.get_task(task_id) is None:
+            raise UserInputError("タスクが見つかりません")
+        names = {user.Id: user.Name for user in self.repository.list_users()}
+        return [
+            {
+                "ChangedAt": change.ChangedAt,
+                "ChangedByUserId": change.ChangedByUserId,
+                "ChangedByUserName": names.get(change.ChangedByUserId or "", ""),
+                "FromUserId": change.FromUserId,
+                "FromUserName": names.get(change.FromUserId or "", ""),
+                "ToUserId": change.ToUserId,
+                "ToUserName": names.get(change.ToUserId or "", ""),
+                "ActualMinutes": int(change.ActualMinutes),
+                "Source": change.Source,
+            }
+            for change in self.repository.list_task_assignee_changes(task_id)
+        ]
+
     def update_task_assignee_and_end_date(
         self,
         task_id: str,

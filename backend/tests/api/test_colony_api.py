@@ -9,13 +9,15 @@ from app.tms_core.services.colony import ColonyService
 from tests.services.test_rankings import _build_service
 
 
-def _client(tmp_path, monkeypatch):
+def _client(tmp_path, monkeypatch, *, with_repository: bool = False):
     service, repository, ids = _build_service(tmp_path)
     runtime = SimpleNamespace(colony=ColonyService(repository=repository, tms=service), service=service)
     monkeypatch.setattr(main, "get_runtime", lambda: runtime)
     # 起動時の初期化（会社データの読み込みなど）はこのテストでは走らせない。
     monkeypatch.setattr(main.app.router, "on_startup", [])
     monkeypatch.setattr(main.app.router, "on_shutdown", [])
+    if with_repository:
+        return TestClient(main.app), ids, repository
     return TestClient(main.app), ids
 
 
@@ -104,3 +106,46 @@ def test_moving_ants_assigns_and_releases_through_the_api(tmp_path, monkeypatch)
         json={"user_id": ids["worker"], "member_user_id": ids["worker"], "from_sweet_id": sweet},
     )
     assert res.status_code == 200 and res.json()["home_user_id"] == ids["top"]
+
+
+def test_taking_over_a_worked_sweet_asks_with_409_then_moves_on_yes(tmp_path, monkeypatch) -> None:
+    """2026-12-16 社長指摘: 実績のあるお菓子へ別のアリを落とすとエラーになった。"""
+    from datetime import date
+
+    from tests.services.test_colony_service import _work
+
+    client, ids, repository = _client(tmp_path, monkeypatch, with_repository=True)
+    area = client.post(
+        "/api/colony/areas",
+        json={"user_id": ids["top"], "name": "エリア", "end_date": "2026-12-01", "x": 400, "y": 0, "w": 400, "h": 300},
+    ).json()["task_id"]
+    sweet = client.post(
+        "/api/colony/sweets",
+        json={
+            "user_id": ids["top"],
+            "area_task_id": area,
+            "name": "設計",
+            "size": 0,
+            "assigned_manhour": 60,
+            "end_date": "2026-11-30",
+            "x": 500,
+            "y": 100,
+        },
+    ).json()["task_id"]
+    _work(repository, ids["top"], sweet, date(2026, 11, 18), 90)
+    move = {"user_id": ids["top"], "member_user_id": ids["worker"], "to_sweet_id": sweet}
+    res = client.post("/api/colony/ants/move", json=move)
+    assert res.status_code == 409
+    body = res.json()
+    assert body["code"] == "takeover_confirm"
+    assert body["detail"] == "「設計」にはtopの実績90分があります。実績ごとworkerに付け替えますか？"
+    assert body["takeover"] == [{"task_id": sweet, "from_user_id": ids["top"], "actual_minutes": 90}]
+    assert repository.get_task(sweet).AssigneeUserId == ids["top"]
+
+    res = client.post("/api/colony/ants/move", json={**move, "take_over": True})
+    assert res.status_code == 200
+    assert res.json()["took_over"] == [{"task_id": sweet, "actual_minutes": 90}]
+    assert repository.get_task(sweet).AssigneeUserId == ids["worker"]
+    changes = client.get(f"/api/tasks/{sweet}/assignee-changes").json()["Changes"]
+    assert changes[-1]["FromUserName"] == "top" and changes[-1]["ToUserName"] == "worker"
+    assert changes[-1]["ActualMinutes"] == 90 and changes[-1]["Source"] == "colony_takeover"
