@@ -206,6 +206,10 @@ cd frontend && npx vite     # dev server; /api is proxied to :8000
 
 See [AGENTS.md](AGENTS.md) for the product rules the code follows.
 
+## Edit linked tasks in companion project tools
+
+QOLONY remains independent. Pair selected tasks with Microsoft Planner, Azure Boards or OpenProject, in addition to the existing iQUAVIS workflow. Preview before writing, exchange field updates in either direction, and explicitly resolve same-field conflicts. See the [setup and field support guide (Japanese)](docs/companion-sync.ja.md) and [sample configuration](docs/companion-sync.example.json).
+
 ## Security notes
 
 QOLONY is meant for a trusted local network. The password above is a simple gate for the admin

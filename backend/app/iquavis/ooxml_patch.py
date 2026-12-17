@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import posixpath
@@ -22,6 +23,11 @@ _TAG_PREFIX = r"(?:[A-Za-z_][\w.-]*:)?"
 
 class OoxmlPatchError(RuntimeError):
     pass
+
+
+class OoxmlConcurrentEditError(OoxmlPatchError):
+    """Excel の保存と QOLONY の書き込みが重なった。"""
+
 
 
 @dataclass(frozen=True)
@@ -60,7 +66,14 @@ class _WorksheetIndex:
     cells_by_coordinate: dict[str, _IndexedCell]
 
 
-def patch_ooxml_cells(workbook_path: Path, patches: list[OoxmlCellPatch]) -> None:
+def workbook_digest(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def patch_ooxml_cells(
+    workbook_path: Path, patches: list[OoxmlCellPatch], *, expected_digest: str | None = None
+) -> str | None:
     """対象セルと必要なスタイルだけを更新し、それ以外のOOXML部品を保持する。"""
 
     if not patches:
@@ -79,6 +92,9 @@ def patch_ooxml_cells(workbook_path: Path, patches: list[OoxmlCellPatch]) -> Non
             clear_yellow_fill=patch.clear_yellow_fill,
         )
 
+    digest = expected_digest or workbook_digest(workbook_path)
+    if expected_digest is not None and workbook_digest(workbook_path) != expected_digest:
+        raise OoxmlConcurrentEditError("Excel が別の操作で変更されました。再読込してください")
     with ZipFile(workbook_path, "r") as source:
         entries = [(info, source.read(info)) for info in source.infolist()]
         archive_comment = source.comment
@@ -142,7 +158,7 @@ def patch_ooxml_cells(workbook_path: Path, patches: list[OoxmlCellPatch]) -> Non
         )
         modifications[part_name] = _encode_xml(sheet_text, parts[part_name])
 
-    _rewrite_archive(workbook_path, entries, archive_comment, modifications)
+    return _rewrite_archive(workbook_path, entries, archive_comment, modifications, expected_digest=digest)
 
 
 def _workbook_part_map(workbook_xml: bytes, workbook_rels_xml: bytes) -> tuple[dict[str, str], str | None]:
@@ -879,7 +895,8 @@ def _rewrite_archive(
     entries: list[tuple[ZipInfo, bytes]],
     archive_comment: bytes,
     modifications: dict[str, bytes],
-) -> None:
+    *, expected_digest: str,
+) -> str:
     workbook_path = workbook_path.resolve()
     temporary_path: Path | None = None
     try:
@@ -896,8 +913,13 @@ def _rewrite_archive(
             destination.comment = archive_comment
             for info, original_payload in entries:
                 destination.writestr(info, modifications.get(info.filename, original_payload))
+        new_digest = workbook_digest(temporary_path)
+        # 作業中のExcel保存を、古いブック一式で丸ごと上書きしない。
+        if workbook_digest(workbook_path) != expected_digest:
+            raise OoxmlConcurrentEditError("書き込み中に Excel が変更されました。再読込してください")
         os.replace(temporary_path, workbook_path)
         temporary_path = None
+        return new_digest
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)

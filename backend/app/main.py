@@ -21,6 +21,7 @@ from app.api.serializers import to_jsonable
 from app.change_feed import FEED, DayChangeWatch, ExternalWriteWatch, TaskViewCache, event_stream
 from app.db_files import describe, list_db_files, normalize_db_name, write_choice
 from app.runtime import Runtime, build_runtime
+from app.iquavis.ooxml_patch import OoxmlConcurrentEditError
 from app.iquavis.sync import IquavisConflictPermissionError, IquavisConflictStaleError
 from app.tms_core.domain.colony import ColonyPermissionError, TakeoverConfirmationNeeded
 from app.tms_core.services.colony import FrameInput, Keep, SpotInput
@@ -742,6 +743,11 @@ async def _handle_task_conflict(request: Request, exc: TaskConflictError):  # ty
     return JSONResponse(status_code=409, content=content)
 
 
+@app.exception_handler(OoxmlConcurrentEditError)
+async def _excel_changed_during_write(_request: Request, exc: OoxmlConcurrentEditError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     global background_task, external_watch_task, server_started_at
@@ -1147,6 +1153,54 @@ def reorder_wbs_sibling_tasks(body: WbsSiblingReorderBody) -> dict[str, str]:
             ordered_task_ids=body.ordered_task_ids,
         )
     return {"status": "ok", "order_revision": order_revision}
+
+
+class CompanionFieldBody(BaseModel):
+    user_id: str = Field(min_length=1)
+    expected_revision: str = Field(min_length=1)
+    field: Literal["name", "memo"]
+    value: str
+
+
+def _companion_runtime(database: str) -> Runtime:
+    # 試作用DBや別の運用DBへ切り替わっても、以前のペアや資格で書かない。
+    rt = get_runtime()
+    if not rt.is_primary_db or database != rt.db_path.name:
+        raise HTTPException(status_code=409, detail="同期先の運用 DB が一致しません")
+    return rt
+
+
+def _companion_task(rt: Runtime, task_id: str, user_id: str):
+    task = rt.repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="対応するタスクがありません")
+    operator = rt.repository.get_user(user_id)
+    if operator is None or not operator.IsActive or not (operator.IsTopManager or task.AssigneeUserId == operator.Id):
+        raise HTTPException(status_code=403, detail="担当者本人または有効な Top Manager を指定してください")
+    return task
+
+
+@app.get("/api/companions/{database}/tasks/{task_id}")
+def get_companion_task(database: str, task_id: str, user_id: str) -> dict[str, str]:
+    task = _companion_task(_companion_runtime(database), task_id, user_id)
+    return {"id": task.Id, "name": task.Name, "memo": task.Memo, "revision": task_revision(task)}
+
+
+@app.patch("/api/companions/{database}/tasks/{task_id}")
+def patch_companion_task(database: str, task_id: str, body: CompanionFieldBody) -> dict[str, Any]:
+    rt = _companion_runtime(database)
+    _companion_task(rt, task_id, body.user_id)
+    with _guard_task_revision(rt, task_id, body.expected_revision, operator_user_id=body.user_id):
+        # 既存の権限・完了状態・同時編集検査を通す。整形・切り詰めによる往復の情報欠落を避ける。
+        if body.field == "name":
+            if not body.value or body.value != " ".join(body.value.split()) or len(body.value) > 1024:
+                raise HTTPException(status_code=422, detail="この名称は QOLONY でそのまま表現できません")
+            rt.service.rename_task(task_id, body.value, operator_user_id=body.user_id)
+        else:
+            if body.value != body.value.strip():
+                raise HTTPException(status_code=422, detail="メモの前後に空白があります")
+            rt.service.set_task_memo(task_id, body.value, operator_user_id=body.user_id)
+        return _task_mutation_payload(rt, task_id)
 
 
 @app.get("/api/tasks/{task_id}")
