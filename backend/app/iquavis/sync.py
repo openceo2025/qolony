@@ -848,6 +848,24 @@ class IQuavisSyncService:
         now: datetime | None = None,
         workbook_fingerprint: str | None = None,
     ) -> EditorWorkbookSyncResult:
+        # 初期整合だけでなく、毎日の通常同期でも曖昧な行を一切採用しない。
+        # 同じIDの先頭行だけの採用は、別の行の手編集を消すおそれがある。
+        seen: set[str] = set()
+        duplicates: set[str] = set()
+        for row in snapshot.tasks:
+            key = _effective_iquavis_id(row.iquavis_task_id)
+            if key and key in seen:
+                duplicates.add(key)
+            seen.add(key)
+        record_seen: set[str] = set()
+        for row in snapshot.task_sync_records:
+            key = _effective_iquavis_id(row.iquavis_id)
+            if key and key in record_seen:
+                duplicates.add(key)
+            record_seen.add(key)
+        if duplicates:
+            listed = ", ".join(sorted(duplicates)[:10])
+            raise UserInputError(f"同じ iQUAVIS ID の行が複数あります。書き込み前に同期を停止しました: {listed}")
         imported = self.import_new_tasks_from_editor_snapshot(snapshot)
         conflict_result = IquavisEditorConflictSyncService(
             repository=self.repository,
@@ -894,6 +912,8 @@ class IQuavisSyncService:
         snapshot = self._without_excluded_targets(
             self._with_link_target_targets(self._load_editor_snapshot(workbook_adapter, resolved_path))
         )
+        if self._workbook_fingerprint(resolved_path) != workbook_fingerprint:
+            raise IquavisConflictStaleError("読み込み中に Excel が変更されました。再読込してから同期してください")
         return self.run_editor_snapshot_sync(
             snapshot,
             workbook_path=resolved_path,

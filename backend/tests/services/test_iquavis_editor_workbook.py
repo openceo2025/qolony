@@ -4,6 +4,8 @@ import os
 from datetime import date
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import pytest
+
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
@@ -558,3 +560,19 @@ def test_openpyxl_editor_workbook_adapter_reads_root_only_domain_sheet_without_p
     target_by_id = {target.iquavis_id: target for target in snapshot.synced_targets}
     assert target_by_id["DOMAIN-ROOT"].kind == "task_domain"
     assert target_by_id["TASK-NEW"].kind == "task"
+
+
+def test_external_workbook_save_between_snapshot_and_patch_is_not_overwritten(tmp_path) -> None:
+    from app.iquavis.ooxml_patch import OoxmlPatchError
+    path = tmp_path / "tasks.xlsx"
+    _save_workbook(path)
+    adapter = OpenpyxlIquavisEditorWorkbookAdapter()
+    snapshot = adapter.load_snapshot(path)
+    book = load_workbook(path)
+    book["全タスク"]["D2"] = "別の作業者が付けた名前"
+    book.save(path)
+    book.close()
+    saved = path.read_bytes()
+    with pytest.raises(OoxmlPatchError, match="再読込"):
+        adapter.write_qolony_updates(path,[IquavisEditorQolonyUpdate("TASK-1", snapshot.task_sync_records[0].iquavis_current, ("name",))])
+    assert path.read_bytes() == saved
