@@ -260,8 +260,33 @@ def test_completed_task_rejects_edit_and_split(tmp_path) -> None:
         )
 
 
+def _nest_children_under_middle(service, repository, root_id: str, child_ids: list[str]) -> str:
+    """一番上のタスク（エリア）と子の間に中間の親を挟み、その中間の親のIDを返す。"""
+    root = repository.get_task(root_id)
+    assert root is not None
+    middle = repository.create_task(
+        NewTaskInput(
+            ProjectId=root.ProjectId,
+            ParentTaskId=root_id,
+            Name="中間タスク",
+            Type="GroupTask",
+            AssigneeUserId=root.AssigneeUserId,
+            CreatorUserId=root.CreatorUserId,
+            StartDate=root.StartDate,
+            EndDate=root.EndDate,
+            AssignedManHour=600,
+            PlannedDeliverables=[],
+        )
+    )
+    for child_id in child_ids:
+        repository.update_task_parent(child_id, middle.Id)
+    service.recompute_all_task_progress()
+    return middle.Id
+
+
 def test_parent_auto_completes_when_all_children_completed(tmp_path) -> None:
-    service, repository, member_id, parent_id, child_id, child2_id = _build_service(tmp_path)
+    service, repository, member_id, root_id, child_id, child2_id = _build_service(tmp_path)
+    parent_id = _nest_children_under_middle(service, repository, root_id, [child_id, child2_id])
 
     service.complete_task(child_id, operator_user_id=member_id)
     service.complete_task(child2_id, operator_user_id=member_id)
@@ -270,6 +295,80 @@ def test_parent_auto_completes_when_all_children_completed(tmp_path) -> None:
     assert parent is not None
     assert parent.Status == "Completion"
     assert parent.ProgressRate == pytest.approx(100.0)
+
+
+def test_root_area_stays_open_when_all_children_completed(tmp_path) -> None:
+    service, repository, member_id, root_id, child_id, child2_id = _build_service(tmp_path)
+
+    service.complete_task(child_id, operator_user_id=member_id)
+    service.complete_task(child2_id, operator_user_id=member_id)
+
+    root = repository.get_task(root_id)
+    assert root is not None
+    assert root.Status == "DuringStart"
+    assert root.ProgressRate == pytest.approx(100.0)
+
+    # エリアは閉じていないので、新しいタスクを置ける。
+    top = repository.get_user_by_name("山田")
+    assert top is not None
+    service.create_task(
+        name="あとから追加",
+        assignee_user_id=member_id,
+        creator_user_id=top.Id,
+        assigned_manhour=60,
+        end_date=date.today() + timedelta(days=30),
+        parent_task_id=root_id,
+        planned_deliverables=[],
+        is_rework=False,
+        memo="",
+    )
+    root_after = repository.get_task(root_id)
+    assert root_after is not None
+    assert root_after.Status == "DuringStart"
+    assert root_after.ProgressRate < 100.0
+
+
+def test_root_area_stays_open_when_all_children_aborted(tmp_path) -> None:
+    service, repository, _, root_id, child_id, child2_id = _build_service(tmp_path)
+
+    repository.update_task_status(child_id, "Abort", 0.0)
+    repository.update_task_status(child2_id, "Abort", 0.0)
+    service.recompute_all_task_progress()
+
+    root = repository.get_task(root_id)
+    assert root is not None
+    assert root.Status not in ("Completion", "Abort")
+
+
+def test_explicitly_closed_root_area_stays_closed_until_reopened(tmp_path) -> None:
+    service, repository, member_id, root_id, child_id, _ = _build_service(tmp_path)
+    top = repository.get_user_by_name("山田")
+    assert top is not None
+
+    # 子が残っていても、明示的に閉じたエリアは閉じたまま。
+    service.complete_task(root_id)
+    service.recompute_all_task_progress()
+    root = repository.get_task(root_id)
+    assert root is not None
+    assert root.Status == "Completion"
+
+    with pytest.raises(UserInputError):
+        service.create_task(
+            name="閉じたエリアへ",
+            assignee_user_id=member_id,
+            creator_user_id=top.Id,
+            assigned_manhour=60,
+            end_date=date.today() + timedelta(days=30),
+            parent_task_id=root_id,
+            planned_deliverables=[],
+            is_rework=False,
+            memo="",
+        )
+
+    service.reopen_task(root_id)
+    reopened = repository.get_task(root_id)
+    assert reopened is not None
+    assert reopened.Status not in ("Completion", "Abort")
 
 
 def test_complete_task_batches_rollup_updates_and_reuses_progress_aggregate(tmp_path, monkeypatch) -> None:
@@ -367,7 +466,8 @@ def test_complete_task_is_fast_with_many_sqlite_rollup_updates(tmp_path) -> None
 
 
 def test_parent_reopens_when_resplit_adds_incomplete_child(tmp_path) -> None:
-    service, repository, member_id, parent_id, child_id, child2_id = _build_service(tmp_path)
+    service, repository, member_id, root_id, child_id, child2_id = _build_service(tmp_path)
+    parent_id = _nest_children_under_middle(service, repository, root_id, [child_id, child2_id])
 
     service.complete_task(child_id, operator_user_id=member_id)
     service.complete_task(child2_id, operator_user_id=member_id)

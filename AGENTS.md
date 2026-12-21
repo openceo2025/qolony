@@ -47,6 +47,8 @@ AI コーディングエージェントと開発者向けのプロジェクト�
 - タスクは親子階層を持つ。工数は分単位で保持する。
 - 30分単位の丸めは `backend/app/tms_core/domain/rounding.py` を正とする。
 - 親子進捗集計は `backend/app/tms_core/domain/progress.py` を正とする。
+- 親タスクの状態は子から決まる（子が全部完了なら完了）。ただし一番上のタスク（巣の外のエリア）は例外で、
+  明示的に完了・中止にするまで続く。子が全部済んでも自動では閉じない（`_desired_statuses_for_hierarchy`）。
 
 ### 4.2 Timer / Actual Manhour
 

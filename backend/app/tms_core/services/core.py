@@ -2617,7 +2617,16 @@ class TmsService:
 
             child_statuses = [walk(child.Id) for child in children]
             active_child_statuses = [status for status in child_statuses if status != "Abort"]
-            if child_statuses and not active_child_statuses:
+            if task.ParentTaskId is None:
+                # 一番上のタスクは巣の外の「エリア」。エリアは明示的に閉じる（完了・中止にする）まで続く。
+                # 中のお菓子が全部済んでも自動で完了にはしない。自動で完了にすると、新しいお菓子を
+                # 置こうとしたときに「完了タスクの配下」として断られてしまうため。
+                if task.Status in TERMINAL_TASK_STATUSES:
+                    desired_status = task.Status
+                else:
+                    started = aggregates.get(task_id).Started if task_id in aggregates else (task.Status != "NotStart")
+                    desired_status = "DuringStart" if started else "NotStart"
+            elif child_statuses and not active_child_statuses:
                 desired_status = "Abort"
             elif active_child_statuses and all(status == "Completion" for status in active_child_statuses):
                 desired_status = "Completion"

@@ -169,6 +169,49 @@ def test_assignment_rights(tmp_path) -> None:
     assert repository.get_task(task_id).AssigneeUserId == ids["other"]
 
 
+def test_area_stays_open_after_all_sweets_are_done_and_takes_new_sweets(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id, _ = colony.create_area(ids["top"], name="エリア", end_date=date(2026, 12, 1))
+    first, _ = colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="仕事1", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    second, _ = colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="仕事2", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    service.complete_task(first)
+    service.complete_task(second)
+
+    # 中のお菓子が全部済んでも、エリアは閉じていない。
+    area = repository.get_task(area_id)
+    assert area is not None and area.Status not in ("Completion", "Abort")
+
+    # だから新しいお菓子をそのまま置ける。
+    third, _ = colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="仕事3", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    assert repository.get_task(third).ParentTaskId == area_id
+
+
+def test_explicitly_closed_area_refuses_new_sweets_until_reopened(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id, _ = colony.create_area(ids["top"], name="エリア", end_date=date(2026, 12, 1))
+    colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="仕事", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    service.complete_task(area_id)
+    assert repository.get_task(area_id).Status == "Completion"
+    with pytest.raises(UserInputError):
+        colony.drop_sweet(
+            ids["top"], area_task_id=area_id, name="後から", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+        )
+
+    service.reopen_task(area_id)
+    later, _ = colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="後から", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    assert repository.get_task(later).ParentTaskId == area_id
+
+
 def test_contributions_follow_ranking_publication_and_sum_teams(tmp_path) -> None:
     colony, _, repository, ids = _colony(tmp_path)
     for user, minutes in (("worker", 600), ("mentor", 300), ("other", 60), ("top", 0)):
