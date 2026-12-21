@@ -2617,10 +2617,11 @@ class TmsService:
 
             child_statuses = [walk(child.Id) for child in children]
             active_child_statuses = [status for status in child_statuses if status != "Abort"]
-            if task.ParentTaskId is None:
+            if task.ParentTaskId is None and not task.IQuavisTaskId:
                 # 一番上のタスクは巣の外の「エリア」。エリアは明示的に閉じる（完了・中止にする）まで続く。
                 # 中のお菓子が全部済んでも自動で完了にはしない。自動で完了にすると、新しいお菓子を
                 # 置こうとしたときに「完了タスクの配下」として断られてしまうため。
+                # iQUAVISと結んだタスクは向こうの親子集計と合わせる必要があるので、従来どおり子から決める。
                 if task.Status in TERMINAL_TASK_STATUSES:
                     desired_status = task.Status
                 else:
