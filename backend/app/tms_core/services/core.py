@@ -1345,12 +1345,13 @@ class TmsService:
             raise UserInputError("諡・ｽ楢・∪縺溘・菴懈・閠・′蟄伜惠縺励∪縺帙ｓ")
 
         task_type = "Task"
+        reopen_ids: list[str] = []
         if parent_task_id:
             parent = self.repository.get_task(parent_task_id)
             if parent is None:
                 raise UserInputError("隕ｪ繧ｿ繧ｹ繧ｯ縺瑚ｦ九▽縺九ｊ縺ｾ縺帙ｓ")
-            if parent.Status in TERMINAL_TASK_STATUSES:
-                raise UserInputError("完了・中止タスクの配下には子タスクを追加できません")
+            # 完了の親にも足せる。足したら親（と完了の祖先）は未完了に戻す（2026-12-22 社長要望）。
+            reopen_ids = self._completed_ancestors_to_reopen(parent_task_id)
             task_type = "Task"
         else:
             if not creator.IsTopManager and not allow_root_by_caller:
@@ -1388,7 +1389,7 @@ class TmsService:
                     first_parent_id=parent_task_id,
                 )
                 warnings.append("親タスクの期間外だったため、親タスクと祖先タスクの期間を自動調整しました。")
-        self.recompute_all_task_progress()
+        self._reopen_and_recompute(reopen_ids)
         return created.Id, warnings
 
     def set_crash_zone_pct(self, value: float) -> None:
@@ -1618,15 +1619,16 @@ class TmsService:
         all_tasks = self.repository.list_tasks(task.ProjectId)
         task_by_id = {item.Id: item for item in all_tasks}
         parent = None
+        reopen_ids: list[str] = []
         if parent_task_id is not None:
             parent = task_by_id.get(parent_task_id)
             if parent is None:
                 raise UserInputError("親タスクが見つかりません")
             if parent.ProjectId != task.ProjectId:
                 raise UserInputError("別プロジェクトのタスクは親にできません")
-            if parent.Status in TERMINAL_TASK_STATUSES:
-                raise UserInputError("完了・中止タスクは親にできません")
             self._assert_no_parent_cycle(task.Id, parent.Id, task_by_id)
+            # 完了の親へも移せる。移したら親（と完了の祖先）は未完了に戻す。中止の親へは移せない。
+            reopen_ids = self._completed_ancestors_to_reopen(parent.Id)
         else:
             project = self.get_project()
 
@@ -1649,8 +1651,43 @@ class TmsService:
             warnings.append("移動先の親タスク期間を、移動したタスクが収まるよう自動調整しました。")
         elif parent is None and (task.StartDate < project.StartDate or task.EndDate > project.EndDate):
             warnings.append("タスク期間がプロジェクト期間外です。必要に応じてプロジェクト期間を見直してください。")
-        self.recompute_all_task_progress()
+        self._reopen_and_recompute(reopen_ids)
         return warnings
+
+    def _completed_ancestors_to_reopen(self, parent_task_id: str) -> list[str]:
+        """子を足す（移す）親と、その祖先のうち完了になっているタスクのID（親から上へ）。
+
+        完了の親に新しい仕事が来たら、その親はもう終わっていない。親と完了の祖先を未完了に戻す
+        （2026-12-22 社長要望: 完了済みのエリアにも新しいエサを置けるようにし、自動で未完了に戻す）。
+        中止は「やめた」印なので、中止の親や祖先の下には従来どおり足せない（再開してから足す）。
+        """
+        reopen: list[str] = []
+        seen: set[str] = set()
+        current_id: str | None = parent_task_id
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            current = self.repository.get_task(current_id)
+            if current is None:
+                break
+            if current.Status == "Abort":
+                raise UserInputError("中止タスクの配下には子タスクを追加できません。再開してから追加してください")
+            if current.Status == "Completion":
+                reopen.append(current.Id)
+            current_id = current.ParentTaskId
+        return reopen
+
+    def _reopen_and_recompute(self, reopen_ids: list[str]) -> None:
+        """完了から戻すタスクを未着手にしてから全体を再計算する。
+
+        いったん NotStart にしておけば、再計算が子と実績から NotStart / DuringStart を決め直す
+        （一番上のタスクも、完了・中止でなければ子から着手の有無を決める）。
+        """
+        for task_id in reopen_ids:
+            self.repository.update_task_status(task_id=task_id, status="NotStart", progress_rate=0.0)
+        changed_task_ids = self.recompute_all_task_progress()
+        if reopen_ids:
+            # iQUAVIS とつながる親を戻したときは、完了・再開と同じく向こうへ送る列に入れる。
+            self._queue_iquavis_progress_sync_for_tasks(changed_task_ids | set(reopen_ids))
 
     def _assert_no_parent_cycle(
         self,

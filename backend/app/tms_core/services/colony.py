@@ -27,6 +27,7 @@ from app.tms_core.domain.colony import (
     can_assign,
     can_change_leader_or_remove,
     can_create_area,
+    area_deletion_problem,
     can_delete_sweet,
     deletion_problem,
     can_dig_room,
@@ -967,6 +968,60 @@ class ColonyService:
         changed = self.tms.recompute_all_task_progress() - ids
         self.tms._queue_iquavis_progress_sync_for_tasks(changed)
         return {"status": "ok", "deleted": sorted(ids), "parent_task_id": parent_id}
+
+    def delete_area(self, actor_id: str, task_id: str) -> dict[str, Any]:
+        """空のエリア（一番上のタスク）を消す（2026-12-22 社長要望: うっかり引いたエリアを Delete で消す）。
+
+        消せるのはエリアを編集できる課長以上だけ。中にお菓子のあるエリアは消さない（area_deletion_problem）。
+        画面の「元に戻す」は、返す名前・期日・枠でエリアを作り直す。そのために消す前の値を返す。
+        """
+        actor = self._actor(actor_id)
+        if not can_create_area(self._role(actor)):
+            raise ColonyPermissionError("エリアを消せるのは課長以上です")
+        tasks = self.repository.list_tasks(self.tms.get_project().Id)
+        by_id = {task.Id: task for task in tasks}
+        task = by_id.get(task_id)
+        if task is None:
+            raise UserInputError("エリアが見つかりません。もう消えているかもしれません")
+        label = f"「{task.Name}」"
+        if task.ParentTaskId and task.ParentTaskId in by_id:
+            raise UserInputError(f"{label}はエリア（一番上のタスク）ではないので、ここでは消せません")
+        has_sweets = any(item.ParentTaskId == task.Id for item in tasks)
+        records = self.repository.task_ids_with_work_records([task.Id])
+        timing = {timer.TaskId for timer in self.repository.list_running_timers()}
+        problem = area_deletion_problem(
+            label,
+            has_sweets=has_sweets,
+            item=DeletionItem(
+                Name=task.Name,
+                Status=task.Status,
+                ActualMinutes=int(task.ActualManHour or 0),
+                Linked=bool(str(task.IQuavisTaskId or "").strip()),
+                Records=task.Id in records,
+                Timing=task.Id in timing,
+            ),
+        )
+        if problem:
+            raise UserInputError(problem)
+        placement = next((p for p in self.repository.list_colony_placements() if p.TaskId == task.Id), None)
+        frame = (
+            {"x": placement.X, "y": placement.Y, "w": placement.W, "h": placement.H}
+            if placement is not None and placement.W is not None and placement.H is not None
+            else None
+        )
+        try:
+            self.repository.delete_tasks([task.Id])
+        except ValueError as error:
+            raise UserInputError(f"{label}にいま記録が付いたので消せませんでした") from error
+        self.tms.forget_deleted_tasks({task.Id})
+        self.tms.recompute_all_task_progress()
+        return {
+            "status": "ok",
+            "deleted": [task.Id],
+            "name": task.Name,
+            "end_date": task.EndDate.isoformat(),
+            "frame": frame,
+        }
 
     def assign(self, actor_id: str, task_id: str, assignee_id: str) -> None:
         actor = self._actor(actor_id)

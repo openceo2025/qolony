@@ -87,6 +87,8 @@ export interface SceneState {
   policies?: ColonyPolicy[];
   /** 在籍者全員。巣の入口のまわりに1匹ずつ立ち、つかんでお菓子へ運ぶと担当になる（2026-12-08）。 */
   roster?: RosterAnt[];
+  /** エリア編集で選んでいるエリア（Delete で消す対象）。 */
+  editingArea?: string | null;
 }
 interface Callbacks {
   pick(p: Point, food: string | null): void;
@@ -113,6 +115,8 @@ interface Callbacks {
   drawArea?(box: Box): void;
   /** エリアを動かした（delta あり）・大きさを変えた（delta なし）。 */
   editArea?(id: string, box: Box, delta: Point | null): void;
+  /** エリア編集で枠をつかんだ（そのエリアを選ぶ）・空いた地面をクリックした（null = 選ぶのをやめる）。 */
+  pickArea?(id: string | null): void;
   /** その操作ができない理由を、すぐ利用者に知らせる。 */
   notice?(text: string): void;
 }
@@ -462,14 +466,15 @@ export function mountScene(
   }
   const areaOfFood = (id: string) => areasOf().find((a) => a.sweets.some((s) => s.id === id)) ?? null;
   const down = (e: PointerEvent) => {
-    if (e.button !== 0 && e.button !== 1) return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
     const p = local(e);
     const w = toWorld(p);
     canvas.focus({ preventScroll: true });
     const tool = read().tool;
     let grab: Grab = { kind: "pan" };
-    if (e.button === 1) {
-      // 中ボタンはどの道具を持っていても地図を動かす。
+    if (e.button === 1 || e.button === 2) {
+      // 中ボタンと右ボタンは、どの道具を持っていても地図を動かす（2026-12-22 社長要望: エリア編集中は
+      // 左ドラッグが枠づくりになるので、パンしようとして思わぬ所にエリアを作ってしまう。右ならいつでもパン）。
     } else if (tool === "chalk") {
       grab = { kind: "stroke", points: [w] };
     } else if (tool === "eraser") {
@@ -477,9 +482,10 @@ export function mountScene(
       rubAt(w, grab.touched);
     } else if (tool === "area") {
       const at = areaGrabAt(w);
-      if (at && cb.canEditAreas?.())
+      if (at && cb.canEditAreas?.()) {
         grab = { kind: "area", ...at, from: w, preview: at.area.box, delta: { x: 0, y: 0 }, problem: null, clamp: null };
-      else if (!at) grab = { kind: "rubber", from: w };
+        cb.pickArea?.(at.area.id);
+      } else if (!at) grab = { kind: "rubber", from: w };
     } else {
       grab = pickGrab(w) ?? grab;
       if (grab.kind === "ant") grab.targets = cb.antTargets?.(grab.owner, grab.from) ?? new Map();
@@ -624,7 +630,11 @@ export function mountScene(
         cb.enterNest();
         return;
       }
-      if (read().tool === "area") return;
+      if (read().tool === "area") {
+        // 空いた地面をクリックしたら、選んでいたエリアを外す。
+        if (grab.kind === "rubber") cb.pickArea?.(null);
+        return;
+      }
       cb.pick(w, food);
     }
   };
@@ -632,6 +642,8 @@ export function mountScene(
     drag = null;
     canvas.style.cursor = "default";
   };
+  /** 右ドラッグでパンするので、地図の上ではブラウザの右クリックメニューを出さない。 */
+  const contextMenu = (e: MouseEvent) => e.preventDefault();
   const leave = () => {
     pointer = null;
     hover = null;
@@ -702,6 +714,7 @@ export function mountScene(
   canvas.addEventListener("pointerup", up);
   canvas.addEventListener("pointercancel", cancel);
   canvas.addEventListener("pointerleave", leave);
+  canvas.addEventListener("contextmenu", contextMenu);
   canvas.addEventListener("keydown", key);
   function render(time: number) {
     if (!active) return;
@@ -1413,13 +1426,16 @@ export function mountScene(
     if (tool === "area") {
       // 枠の角をつかめることが分かるように、編集できるエリアには角の印を出す。
       const editable = !!cb.canEditAreas?.();
+      const editing = read().editingArea ?? null;
       for (const area of areasOf()) {
         if (!inView(area.box.x + area.box.w / 2, area.box.y + area.box.h / 2, area.box.w + area.box.h)) continue;
-        const hot = hoverArea?.area.id === area.id;
-        frameBox(area.box, hot ? "#2f7d6f" : "#fff6e0", hot ? [] : [8, 6]);
+        const chosen = editable && editing === area.id;
+        const hot = chosen || hoverArea?.area.id === area.id;
+        // 選んでいるエリア（Delete で消す対象）は、塗りを付けて分かるようにする。
+        frameBox(area.box, hot ? "#2f7d6f" : "#fff6e0", hot ? [] : [8, 6], chosen ? "#2f7d6f1c" : undefined);
         // 編集しているあいだは、どの倍率でもエリアの名前を出しておく（2026-11-28 社長要望）。
         const moving = held?.kind === "area" && held.area.id === area.id ? held.preview : area.box;
-        label(area.name, moving.x + 16 * px, moving.y - 8 * px, false, moving.w - 24 * px);
+        label(chosen ? `${area.name}（Deleteで消す）` : area.name, moving.x + 16 * px, moving.y - 8 * px, false, moving.w - 24 * px);
         if (!editable) continue;
         const r = (hot ? 7 : 5) * px;
         c.save();
@@ -1637,6 +1653,7 @@ export function mountScene(
       canvas.removeEventListener("pointerup", up);
       canvas.removeEventListener("pointercancel", cancel);
       canvas.removeEventListener("pointerleave", leave);
+      canvas.removeEventListener("contextmenu", contextMenu);
       canvas.removeEventListener("keydown", key);
     },
   };

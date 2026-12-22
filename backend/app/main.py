@@ -1833,6 +1833,14 @@ def delete_colony_sweet(task_id: str, body: ColonyActorBody) -> dict[str, Any]:
         return rt.colony.delete_sweet(body.user_id, task_id)
 
 
+@app.post("/api/colony/areas/{task_id}/delete")
+def delete_colony_area(task_id: str, body: ColonyActorBody) -> dict[str, Any]:
+    rt = get_runtime()
+    # 空のエリアだけを消す（2026-12-22）。消してよいかはサーバーがいまの中身で決めるので、排他だけかける。
+    with _guard_task_mutation():
+        return rt.colony.delete_area(body.user_id, task_id)
+
+
 @app.post("/api/colony/tasks/{task_id}/assign")
 def assign_colony_task(task_id: str, body: ColonyAssignBody) -> dict[str, Any]:
     rt = get_runtime()

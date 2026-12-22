@@ -192,7 +192,7 @@ def test_area_stays_open_after_all_sweets_are_done_and_takes_new_sweets(tmp_path
     assert repository.get_task(third).ParentTaskId == area_id
 
 
-def test_explicitly_closed_area_refuses_new_sweets_until_reopened(tmp_path) -> None:
+def test_explicitly_closed_area_takes_new_sweet_and_reopens(tmp_path) -> None:
     colony, service, repository, ids = _colony(tmp_path)
     area_id, _ = colony.create_area(ids["top"], name="エリア", end_date=date(2026, 12, 1))
     colony.drop_sweet(
@@ -200,16 +200,23 @@ def test_explicitly_closed_area_refuses_new_sweets_until_reopened(tmp_path) -> N
     )
     service.complete_task(area_id)
     assert repository.get_task(area_id).Status == "Completion"
-    with pytest.raises(UserInputError):
-        colony.drop_sweet(
-            ids["top"], area_task_id=area_id, name="後から", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
-        )
 
-    service.reopen_task(area_id)
+    # 閉じた（完了の）エリアにも置ける。置いたらエリアは未完了に戻る（2026-12-22 社長要望）。
     later, _ = colony.drop_sweet(
         ids["top"], area_task_id=area_id, name="後から", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
     )
     assert repository.get_task(later).ParentTaskId == area_id
+    assert repository.get_task(area_id).Status not in ("Completion", "Abort")
+
+
+def test_aborted_area_refuses_new_sweets(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id, _ = colony.create_area(ids["top"], name="エリア", end_date=date(2026, 12, 1))
+    repository.update_task_status(area_id, "Abort", 0.0)
+    with pytest.raises(UserInputError, match="中止"):
+        colony.drop_sweet(
+            ids["top"], area_task_id=area_id, name="後から", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+        )
 
 
 def test_contributions_follow_ranking_publication_and_sum_teams(tmp_path) -> None:
@@ -814,3 +821,32 @@ def test_started_finished_linked_or_timed_sweets_are_kept(tmp_path) -> None:
         colony.delete_sweet(ids["top"], worked)
     for task_id in (started, done, linked, timed, worked):
         assert repository.get_task(task_id) is not None
+
+
+def test_delete_empty_area_returns_what_undo_needs(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id, _ = colony.create_area(
+        ids["top"], name="うっかり", end_date=date(2026, 12, 1), frame=(1000.0, 1000.0, 300.0, 300.0)
+    )
+
+    result = colony.delete_area(ids["top"], area_id)
+
+    assert repository.get_task(area_id) is None
+    assert result["name"] == "うっかり"
+    assert result["end_date"] == "2026-12-01"
+    assert result["frame"] == {"x": 1000.0, "y": 1000.0, "w": 300.0, "h": 300.0}
+    assert all(p.TaskId != area_id for p in repository.list_colony_placements())
+
+
+def test_delete_area_refuses_area_with_sweets_and_non_managers(tmp_path) -> None:
+    colony, service, repository, ids = _colony(tmp_path)
+    area_id, _ = colony.create_area(ids["top"], name="エリア", end_date=date(2026, 12, 1))
+    colony.drop_sweet(
+        ids["top"], area_task_id=area_id, name="仕事", size=0, assigned_minutes=60, end_date=date(2026, 11, 30)
+    )
+    with pytest.raises(UserInputError, match="お菓子があるので"):
+        colony.delete_area(ids["top"], area_id)
+    empty_id, _ = colony.create_area(ids["top"], name="空", end_date=date(2026, 12, 1))
+    with pytest.raises(ColonyPermissionError):
+        colony.delete_area(ids["worker"], empty_id)
+    assert repository.get_task(empty_id) is not None

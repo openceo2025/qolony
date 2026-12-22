@@ -434,6 +434,17 @@ def deletion_problem(label: str, items: list[DeletionItem]) -> str | None:
     return None
 
 
+def area_deletion_problem(label: str, *, has_sweets: bool, item: DeletionItem) -> str | None:
+    """エリア（一番上のタスク）を消せない理由。消せるなら None（2026-12-22 社長要望: 編集中のエリアを Delete で消す）。
+
+    消せるのは、中にお菓子の無い空のエリアだけ。うっかり引いたエリアを片付けるための機能で、
+    中身ごと消すと「元に戻す」で中のお菓子まで作り直せないため。エリア自体の決まりはお菓子と同じ。
+    """
+    if has_sweets:
+        return f"{label}にはお菓子があるので消せません。先にお菓子を消すか、エリアを完了・中止にしてください"
+    return deletion_problem(label, [item])
+
+
 def is_ancestor(team_id: str, maybe_descendant_id: str | None, teams: Iterable[TeamNode]) -> bool:
     """部屋の付け替えで輪ができないかを調べる。"""
     parents = {team.Id: team.ParentTeamId for team in teams}

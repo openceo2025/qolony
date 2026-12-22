@@ -265,6 +265,18 @@ export const api = {
       `/api/colony/sweets/${encodeURIComponent(taskId)}/delete`,
       { method: "POST", body: JSON.stringify({ user_id: userId }) },
     ),
+  /** 空のエリアを消す（2026-12-22）。返す名前・期日・枠は「元に戻す」で作り直すときに使う。 */
+  colonyDeleteArea: (userId: string, taskId: string) =>
+    request<{
+      status: string;
+      deleted: string[];
+      name: string;
+      end_date: string;
+      frame: { x: number; y: number; w: number; h: number } | null;
+    }>(`/api/colony/areas/${encodeURIComponent(taskId)}/delete`, {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    }),
   colonyAssign: (userId: string, taskId: string, assigneeUserId: string, expectedRevision?: string) =>
     request<TaskMutationResult>(`/api/colony/tasks/${encodeURIComponent(taskId)}/assign`, {
       method: "POST",

@@ -27,6 +27,14 @@ import {
   type CrewContext,
 } from "../colony/crewRules";
 import { deleteRefusal, subtreeOf } from "../colony/sweetDelete";
+import {
+  NOTHING_TO_UNDO,
+  areaUndoMessage,
+  isUndoKey,
+  pushAreaUndo,
+  remapAreaUndo,
+  type AreaUndo,
+} from "../colony/areaUndo";
 import { nest, positionAt } from "../colony/model";
 import type { Box, Kind, Mark, Point, WorldEvent } from "../colony/model";
 import { ROOT_ROOM, NURSERY_ROOM, STORAGE_ROOM, canDigBelow, canEditRoom, layoutNest, roleLabel, sweetSizeLabel } from "../colony/nestModel";
@@ -232,6 +240,10 @@ export function ColonyView(props: Props) {
   const [localSpots, setLocalSpots] = useState<Record<string, ColonyPlacement>>({});
   const [draft, setDraft] = useState<DraftSweet | null>(null);
   const [draftArea, setDraftArea] = useState<DraftArea | null>(null);
+  /** エリア編集で選んでいるエリア（Delete で消す対象）。枠をつかむと選ばれ、空いた地面をクリックすると外れる。 */
+  const [editingArea, setEditingArea] = useState<string | null>(null);
+  /** エリア編集の「元に戻す」（Ctrl+Z / 元に戻すボタン）。新しいものが最後。 */
+  const [areaUndo, setAreaUndo] = useState<AreaUndo[]>([]);
   /** 落としたばかりのお菓子。吹き出しで仮の名前を選んだ状態にし、そのまま書き換えられるようにする。 */
   const [justDropped, setJustDropped] = useState<string | null>(null);
   const selectRef = useRef(props.onSelect);
@@ -428,6 +440,7 @@ export function ColonyView(props: Props) {
     roster,
     // 書き換えられる吹き出しを出している間は、お菓子の読むだけの吹き出しを重ねない。
     hideFoodNotes: !!cardRoot,
+    editingArea: tool === "area" ? editingArea : null,
   };
   const handlers = useRef<{
     pick: (p: Point, id: string | null) => void;
@@ -447,6 +460,7 @@ export function ColonyView(props: Props) {
     canEditAreas: () => boolean;
     drawArea: (box: Box) => void;
     editArea: (id: string, box: Box, delta: Point | null) => void;
+    pickArea: (id: string | null) => void;
     askDelete: (id: string) => void;
   }>();
 
@@ -559,6 +573,9 @@ export function ColonyView(props: Props) {
       );
       if (ok && savedId) {
         setDraftArea((d) => (d && d.box === box ? { ...d, savedId } : d));
+        const created = savedId;
+        setAreaUndo((stack) => pushAreaUndo(stack, { kind: "created", id: created, name }));
+        setEditingArea(created);
         props.onRefresh();
       }
     } finally {
@@ -593,6 +610,103 @@ export function ColonyView(props: Props) {
       x: Math.max(half + 8, Math.min(rect.width - half - 8, p.x)),
       y: Math.max(8, Math.min(rect.height - h - 24, p.y)),
     };
+  }
+
+  /** エリアの枠を保存する。delta があれば中のお菓子も同じだけ動かす。 */
+  function saveFrame(id: string, box: Box, delta: Point | null, sweetsAt?: { id: string; at: Point }[]) {
+    const area = model.areas.find((a) => a.id === id);
+    // 動かすときは中のお菓子も同じだけ動かす。大きさを変えるときはお菓子はそのまま（縮める限界の確認に使う）。
+    const sweets = sweetsAt
+      ? sweetsAt.map((s) => ({ task_id: s.id, x: s.at.x, y: s.at.y }))
+      : delta && area
+        ? area.sweets.map((s) => ({ task_id: s.id, x: s.x + delta.x, y: s.y + delta.y }))
+        : [];
+    const moving = delta || sweetsAt?.length;
+    const keep = keepFor(moving ? null : id, new Set([id, ...sweets.map((s) => s.task_id)]));
+    const spots: Record<string, ColonyPlacement> = { ...keepSpots(keep), [id]: spotOf(box) };
+    for (const s of sweets) spots[s.task_id] = pointSpot(s);
+    return saveLayout(spots, () => api.colonyArrange({ user_id: actor, areas: [{ task_id: id, ...box }], sweets, keep }));
+  }
+  /** 名前を付ける前の枠を捨てる（Delete・やめる）。元に戻すで、もう一度出せる。 */
+  function discardDraftArea() {
+    if (!draftArea || draftArea.savedId) return;
+    const box = draftArea.box;
+    setDraftArea(null);
+    setAreaUndo((stack) => pushAreaUndo(stack, { kind: "draft", box }));
+  }
+  /** 選んでいるエリアを消す（2026-12-22 社長要望）。消せるのは中が空のエリアだけ（最終判断はサーバー）。 */
+  async function deleteArea(id: string) {
+    if (pending) return;
+    const area = model.areas.find((a) => a.id === id);
+    const name = area?.name || formatDisplayText(tasks.find((t) => t.Id === id)?.Name) || "エリア";
+    const holder = { removed: null as { name: string; end_date: string; frame: Box | null } | null };
+    const ok = await act(
+      async () => {
+        const result = await api.colonyDeleteArea(actor, id);
+        holder.removed = { name: result.name, end_date: result.end_date, frame: result.frame };
+      },
+      `エリア「${name}」を消しました（Ctrl+Z で元に戻せます）`,
+      true,
+    );
+    const gone = holder.removed;
+    if (!ok || !gone) return;
+    setEditingArea(null);
+    setAreaUndo((stack) =>
+      pushAreaUndo(stack, { kind: "deleted", id, name: gone.name, endDate: gone.end_date, box: gone.frame ?? area?.box ?? null }),
+    );
+  }
+  /** エリア編集で最後にした操作を元に戻す。戻せたときだけ、覚えている操作から外す。 */
+  async function undoArea() {
+    const entry = areaUndo[areaUndo.length - 1];
+    if (!entry) {
+      say(NOTHING_TO_UNDO);
+      return;
+    }
+    if (pending) return;
+    const drop = () => setAreaUndo((stack) => (stack[stack.length - 1] === entry ? stack.slice(0, -1) : stack.filter((e) => e !== entry)));
+    if (entry.kind === "draft") {
+      drop();
+      setDraftArea({ box: entry.box });
+      say(areaUndoMessage(entry));
+      return;
+    }
+    if (entry.kind === "frame") {
+      setPending(true);
+      try {
+        const ok = await saveFrame(entry.id, entry.box, null, entry.sweets);
+        if (ok) {
+          drop();
+          say(areaUndoMessage(entry));
+        }
+      } finally {
+        setPending(false);
+      }
+      return;
+    }
+    if (entry.kind === "created") {
+      const ok = await act(() => api.colonyDeleteArea(actor, entry.id), areaUndoMessage(entry), true);
+      if (ok) {
+        drop();
+        setEditingArea((current) => (current === entry.id ? null : current));
+      }
+      return;
+    }
+    // 消したエリアを、同じ名前・期日・枠で作り直す。IDが変わるので、前の操作の付け替えもする。
+    const made = { id: "" };
+    const keep = keepFor(null);
+    const ok = await act(
+      async () => {
+        const result = await api.colonyCreateArea(actor, entry.name, entry.endDate, entry.box ?? undefined, keep);
+        made.id = result.task_id;
+      },
+      areaUndoMessage(entry),
+      true,
+    );
+    if (ok && made.id) {
+      const newId = made.id;
+      setAreaUndo((stack) => remapAreaUndo(stack.filter((e) => e !== entry), entry.id, newId));
+      setEditingArea(newId);
+    }
   }
 
   handlers.current = {
@@ -803,14 +917,20 @@ export function ColonyView(props: Props) {
     editArea(id, box, delta) {
       const area = model.areas.find((a) => a.id === id);
       if (!area) return;
-      // 動かすときは中のお菓子も同じだけ動かす。大きさを変えるときはお菓子はそのまま（縮める限界の確認に使う）。
-      const sweets = delta ? area.sweets.map((s) => ({ task_id: s.id, x: s.x + delta.x, y: s.y + delta.y })) : [];
-      const keep = keepFor(delta ? null : id, new Set([id]));
-      const spots: Record<string, ColonyPlacement> = { ...keepSpots(keep), [id]: spotOf(box) };
-      for (const s of sweets) spots[s.task_id] = pointSpot(s);
-      void saveLayout(spots, () =>
-        api.colonyArrange({ user_id: actor, areas: [{ task_id: id, ...box }], sweets, keep }),
-      );
+      // 元に戻すために、前の枠と、一緒に動かす中のお菓子の前の場所を覚えておく。
+      const before: AreaUndo = {
+        kind: "frame",
+        id,
+        name: area.name,
+        box: { ...area.box },
+        sweets: delta ? area.sweets.map((s) => ({ id: s.id, at: { x: s.x, y: s.y } })) : [],
+      };
+      void saveFrame(id, box, delta).then((ok) => {
+        if (ok) setAreaUndo((stack) => pushAreaUndo(stack, before));
+      });
+    },
+    pickArea(id) {
+      setEditingArea(id);
     },
   };
 
@@ -900,6 +1020,7 @@ export function ColonyView(props: Props) {
       canEditAreas: () => handlers.current?.canEditAreas() ?? false,
       drawArea: (box) => handlers.current?.drawArea(box),
       editArea: (id, box, delta) => handlers.current?.editArea(id, box, delta),
+      pickArea: (id) => handlers.current?.pickArea(id),
       notice: (text) => say(text, true),
     });
     scene.current = instance;
@@ -928,6 +1049,13 @@ export function ColonyView(props: Props) {
   const deleteKey = useRef<() => void>(() => undefined);
   deleteKey.current = () => {
     if (overlay) return;
+    if (tool === "area") {
+      // エリア編集中の Delete は、名前を付ける前の枠を捨てるか、選んでいるエリアを消す。お菓子は消さない。
+      if (draftArea && !draftArea.savedId) discardDraftArea();
+      else if (editingArea && permissions?.CreateArea) void deleteArea(editingArea);
+      else say("消したいエリアの枠をクリックして選んでから Delete を押してください", true);
+      return;
+    }
     const id = panel === "task" ? selectedId : panel ? null : cardRoot?.Id ?? null;
     if (id) handlers.current?.askDelete(id);
   };
@@ -942,6 +1070,28 @@ export function ColonyView(props: Props) {
     window.addEventListener("keydown", onDelete);
     return () => window.removeEventListener("keydown", onDelete);
   }, []);
+  // Ctrl+Z（⌘Z）: エリア編集中だけ、最後の操作を元に戻す。字を打っている欄の中ではその欄の取り消しに任せる。
+  const undoKey = useRef<() => void>(() => undefined);
+  undoKey.current = () => {
+    if (tool === "area" && !overlay) void undoArea();
+  };
+  useEffect(() => {
+    const onUndo = (event: KeyboardEvent) => {
+      if (!isUndoKey(event) || event.repeat) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      event.preventDefault();
+      undoKey.current();
+    };
+    window.addEventListener("keydown", onUndo);
+    return () => window.removeEventListener("keydown", onUndo);
+  }, []);
+  // エリア編集を終えたら、選んでいたエリアと元に戻す操作を忘れる（別の編集の続きで思わぬ所が戻らないように）。
+  useEffect(() => {
+    if (tool === "area") return;
+    setEditingArea(null);
+    setAreaUndo([]);
+  }, [tool]);
   /** 消す（「消しますか？」で「消す」を押した）。割ったかけらを消したときは、残ったお菓子を選んだままにする。 */
   async function removeSweet(id: string, label: string) {
     const result = { parent: null as string | null };
@@ -1250,6 +1400,18 @@ export function ColonyView(props: Props) {
               </button>
             </div>
             <div className="map-nav">
+              {tool === "area" && (
+                <button
+                  type="button"
+                  className="tool-btn"
+                  title="エリア編集の最後の操作を元に戻す（Ctrl+Z）"
+                  aria-label="元に戻す"
+                  disabled={!areaUndo.length || pending}
+                  onClick={() => void undoArea()}
+                >
+                  <Icon name="undo" />
+                </button>
+              )}
               <button
                 type="button"
                 className="tool-btn"
@@ -1290,8 +1452,8 @@ export function ColonyView(props: Props) {
                   : tool === "eraser"
                     ? "消したい線や字の上をこする（クリックでも消える） · 赤くなったものが消える · Escで終わる"
                     : tool === "area"
-                    ? "空いた地面をドラッグして新しいエリアを作る · 枠の中をドラッグで移動 · 角や辺をドラッグで大きさを変える · Escで終わる"
-                    : "お菓子をクリックで編集・ドラッグで場所を変える · 巣のまわりのアリをお菓子へ運ぶと担当、お菓子のアリを外へ出すと外す · 巣の入口で巣の中へ"}
+                    ? "空いた地面をドラッグで新しいエリア · 枠の中をドラッグで移動 · 角や辺で大きさ · 右ドラッグで地図を動かす · 枠をクリックして Delete で消す · Ctrl+Z で元に戻す · Escで終わる"
+                    : "お菓子をクリックで編集・ドラッグで場所を変える · 巣のまわりのアリをお菓子へ運ぶと担当、お菓子のアリを外へ出すと外す · 右ドラッグでも地図を動かせる · 巣の入口で巣の中へ"}
               </div>
             )}
             {panel && (
@@ -1549,7 +1711,7 @@ export function ColonyView(props: Props) {
             scene={scene.current}
             box={draftArea.box}
             busy={pending}
-            onCancel={() => setDraftArea(null)}
+            onCancel={discardDraftArea}
             onSave={(name, due) => void saveDraftArea(name, due)}
           />
         )}

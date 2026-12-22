@@ -93,7 +93,8 @@ export function TaskDetailView({
       descendants.add(current);
       stack.push(...(childrenByParent.get(current) ?? []));
     }
-    return allTasks.filter((item) => item.Id !== task.Id && !descendants.has(item.Id) && !isTerminalTaskStatus(item.Status));
+    // 完了の親へも移せる（移すとサーバーが親を未完了に戻す）。中止の親へは移せない（2026-12-22）。
+    return allTasks.filter((item) => item.Id !== task.Id && !descendants.has(item.Id) && !isAbortedTaskStatus(item.Status));
   }, [allTasks, task]);
 
   if (!task) {
