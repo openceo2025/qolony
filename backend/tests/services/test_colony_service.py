@@ -850,3 +850,42 @@ def test_delete_area_refuses_area_with_sweets_and_non_managers(tmp_path) -> None
     with pytest.raises(ColonyPermissionError):
         colony.delete_area(ids["worker"], empty_id)
     assert repository.get_task(empty_id) is not None
+
+
+def test_delete_area_freezes_the_areas_still_laid_out_automatically(tmp_path) -> None:
+    """消した跡へ隣のエリアが詰まってくると、元の枠へ戻せない（2026-12-29）。見えている枠を固めてから消す。"""
+    colony, _, _, ids = _colony(tmp_path)
+    legacy, _ = colony.create_area(ids["top"], name="WBSから来たエリア", end_date=DUE)
+    placed = _area(colony, ids["top"], "置いたエリア", (2000, 0, 400, 300))
+    gone = _area(colony, ids["top"], "うっかり", (400, 0, 400, 300))
+    keep = Keep(
+        Areas=(
+            FrameInput(legacy, 900, 0, 400, 300),
+            FrameInput(placed, 0, 2000, 400, 300),
+            FrameInput(gone, 400, 0, 400, 300),
+        )
+    )
+
+    result = colony.delete_area(ids["top"], gone, keep=keep)
+
+    assert _placement(colony, ids["top"], legacy) == {"X": 900, "Y": 0, "W": 400, "H": 300}
+    # 置き場所のあるエリアは動かない。消したエリアの置き場所は残さない。
+    assert _placement(colony, ids["top"], placed)["X"] == 2000
+    assert _placement(colony, ids["top"], gone) is None
+
+    # 返した枠のまま作り直せる。
+    frame = result["frame"]
+    again = _area(colony, ids["top"], result["name"], (frame["x"], frame["y"], frame["w"], frame["h"]))
+    assert _placement(colony, ids["top"], again) == {"X": 400, "Y": 0, "W": 400, "H": 300}
+
+
+def test_refused_area_deletion_leaves_the_layout_alone(tmp_path) -> None:
+    colony, _, repository, ids = _colony(tmp_path)
+    legacy, _ = colony.create_area(ids["top"], name="WBSから来たエリア", end_date=DUE)
+    area = _area(colony, ids["top"], "中身あり", (400, 0, 400, 300))
+    _crumb(colony, ids["top"], area, (600, 150))
+    keep = Keep(Areas=(FrameInput(legacy, 900, 0, 400, 300),))
+    with pytest.raises(UserInputError, match="お菓子があるので"):
+        colony.delete_area(ids["top"], area, keep=keep)
+    assert repository.get_task(area) is not None
+    assert _placement(colony, ids["top"], legacy) is None

@@ -29,6 +29,8 @@ tmp_*
 tmp-*
 *.tmp
 dist/
+# 同梱の部品はビルド済みのファイルごと入れる（無いと、取っただけでは型検査もビルドも通らない）。
+!frontend/vendor/gantt-task-react/dist/
 
 # OS/editor
 .DS_Store

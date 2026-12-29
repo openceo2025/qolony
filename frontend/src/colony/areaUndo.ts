@@ -2,7 +2,8 @@
 // 戻せるのは、このエリア編集で自分がした操作だけ: 枠を動かす・大きさを変える、エリアを作る、エリアを消す、引いたばかりの枠を捨てる。
 // どう戻すかの判断だけを純粋関数で持ち、サーバーへの送信は画面（ColonyView）が行う。
 // node のテストで実行時 import を避けるため、型の import だけ。
-import type { Box, Point } from "./model";
+import type { ColonyFrame } from "../types";
+import type { AreaFrame, Box, Point } from "./model";
 
 export type AreaUndo =
   /** 枠を動かした・大きさを変えた。box = 前の枠、sweets = 一緒に動かした中のお菓子の前の場所。 */
@@ -28,6 +29,26 @@ export function pushAreaUndo(stack: AreaUndo[], entry: AreaUndo): AreaUndo[] {
  */
 export function remapAreaUndo(stack: AreaUndo[], fromId: string, toId: string): AreaUndo[] {
   return stack.map((entry) => ("id" in entry && entry.id === fromId ? { ...entry, id: toId } : entry));
+}
+
+/** 自動で並んでいるエリアの、いま見えている枠。操作と一緒に送って固めると、置いた・消したもの以外が動かない。 */
+export function frozenAreas(
+  areas: Pick<AreaFrame, "id" | "box" | "placed">[],
+  except: ReadonlySet<string> = new Set(),
+): ColonyFrame[] {
+  return areas.filter((a) => !a.placed && !except.has(a.id)).map((a) => ({ task_id: a.id, ...a.box }));
+}
+
+/**
+ * 消したエリアを元の枠へ戻すとき、固める枠から、その枠に重なるものを外す。
+ * 消したあとに増えたエリア（取り込みや WBS で足したもの）が跡に並ぶことがある。まだ誰も置いていない場所なので、
+ * 固めずに空いた所へ並び直してもらう。辺が接するだけなら重なりにしない（groundEdit.ts の boxesOverlap と同じ）。
+ */
+export function clearOf(frames: ColonyFrame[], box: Box | null): ColonyFrame[] {
+  if (!box) return frames;
+  return frames.filter(
+    (f) => !(f.x < box.x + box.w && box.x < f.x + f.w && f.y < box.y + box.h && box.y < f.y + f.h),
+  );
 }
 
 /** 戻したあとに出す一言。 */

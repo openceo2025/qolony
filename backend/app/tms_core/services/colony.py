@@ -969,11 +969,13 @@ class ColonyService:
         self.tms._queue_iquavis_progress_sync_for_tasks(changed)
         return {"status": "ok", "deleted": sorted(ids), "parent_task_id": parent_id}
 
-    def delete_area(self, actor_id: str, task_id: str) -> dict[str, Any]:
+    def delete_area(self, actor_id: str, task_id: str, *, keep: Keep = Keep()) -> dict[str, Any]:
         """空のエリア（一番上のタスク）を消す（2026-12-22 社長要望: うっかり引いたエリアを Delete で消す）。
 
         消せるのはエリアを編集できる課長以上だけ。中にお菓子のあるエリアは消さない（area_deletion_problem）。
         画面の「元に戻す」は、返す名前・期日・枠でエリアを作り直す。そのために消す前の値を返す。
+        keep は、いま見えているほかのエリアの枠。自動で並んでいたエリアが消した跡へ詰まってくると、
+        元の枠が塞がって戻せなくなるので、消す前に固める（2026-12-29）。
         """
         actor = self._actor(actor_id)
         if not can_create_area(self._role(actor)):
@@ -1009,6 +1011,11 @@ class ColonyService:
             if placement is not None and placement.W is not None and placement.H is not None
             else None
         )
+        # 消すエリア自身の枠は残さない。固めるのは消す前（消したあとに固め損ねると、隣が動いてしまう）。
+        others = Keep(Areas=tuple(a for a in keep.Areas if a.TaskId != task.Id), Sweets=keep.Sweets)
+        rows = self._checked_rows(actor.Id, areas=[], sweets=[], keep=others)
+        if rows:
+            self.repository.save_colony_placements(rows, user_id=actor.Id)
         try:
             self.repository.delete_tasks([task.Id])
         except ValueError as error:

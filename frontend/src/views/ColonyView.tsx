@@ -30,6 +30,8 @@ import { deleteRefusal, subtreeOf } from "../colony/sweetDelete";
 import {
   NOTHING_TO_UNDO,
   areaUndoMessage,
+  clearOf,
+  frozenAreas,
   isUndoKey,
   pushAreaUndo,
   remapAreaUndo,
@@ -477,7 +479,7 @@ export function ColonyView(props: Props) {
   function keepFor(areaId: string | null, except: Set<string> = new Set()): ColonyKeep {
     const area = areaId ? model.areas.find((a) => a.id === areaId) : undefined;
     return {
-      areas: model.areas.filter((a) => !a.placed && !except.has(a.id)).map((a) => ({ task_id: a.id, ...a.box })),
+      areas: frozenAreas(model.areas, except),
       sweets: (area?.sweets ?? [])
         .filter((s) => !s.done && !except.has(s.id))
         .map((s) => ({ task_id: s.id, x: s.x, y: s.y })),
@@ -634,22 +636,35 @@ export function ColonyView(props: Props) {
     setDraftArea(null);
     setAreaUndo((stack) => pushAreaUndo(stack, { kind: "draft", box }));
   }
+  /**
+   * エリアを消す。ほかのエリアのいまの枠も一緒に送って固める。固めないと、自動で並んでいる隣のエリアが
+   * 消した跡へ詰まってきて、Ctrl+Z で元の枠へ戻せなくなる（2026-12-29）。消せたら消す前の値を返す。
+   */
+  async function removeArea(id: string, done: string) {
+    const keep = keepFor(null, new Set([id]));
+    const holder = { removed: null as { name: string; end_date: string; frame: Box | null } | null };
+    setPending(true);
+    try {
+      const ok = await saveLayout(
+        keepSpots(keep),
+        async () => {
+          holder.removed = await api.colonyDeleteArea(actor, id, keep);
+        },
+        done,
+      );
+      if (ok) props.onRefresh();
+      return ok ? holder.removed : null;
+    } finally {
+      setPending(false);
+    }
+  }
   /** 選んでいるエリアを消す（2026-12-22 社長要望）。消せるのは中が空のエリアだけ（最終判断はサーバー）。 */
   async function deleteArea(id: string) {
     if (pending) return;
     const area = model.areas.find((a) => a.id === id);
     const name = area?.name || formatDisplayText(tasks.find((t) => t.Id === id)?.Name) || "エリア";
-    const holder = { removed: null as { name: string; end_date: string; frame: Box | null } | null };
-    const ok = await act(
-      async () => {
-        const result = await api.colonyDeleteArea(actor, id);
-        holder.removed = { name: result.name, end_date: result.end_date, frame: result.frame };
-      },
-      `エリア「${name}」を消しました（Ctrl+Z で元に戻せます）`,
-      true,
-    );
-    const gone = holder.removed;
-    if (!ok || !gone) return;
+    const gone = await removeArea(id, `エリア「${name}」を消しました（Ctrl+Z で元に戻せます）`);
+    if (!gone) return;
     setEditingArea(null);
     setAreaUndo((stack) =>
       pushAreaUndo(stack, { kind: "deleted", id, name: gone.name, endDate: gone.end_date, box: gone.frame ?? area?.box ?? null }),
@@ -684,8 +699,7 @@ export function ColonyView(props: Props) {
       return;
     }
     if (entry.kind === "created") {
-      const ok = await act(() => api.colonyDeleteArea(actor, entry.id), areaUndoMessage(entry), true);
-      if (ok) {
+      if (await removeArea(entry.id, areaUndoMessage(entry))) {
         drop();
         setEditingArea((current) => (current === entry.id ? null : current));
       }
@@ -693,7 +707,7 @@ export function ColonyView(props: Props) {
     }
     // 消したエリアを、同じ名前・期日・枠で作り直す。IDが変わるので、前の操作の付け替えもする。
     const made = { id: "" };
-    const keep = keepFor(null);
+    const keep: ColonyKeep = { areas: clearOf(frozenAreas(model.areas), entry.box), sweets: [] };
     const ok = await act(
       async () => {
         const result = await api.colonyCreateArea(actor, entry.name, entry.endDate, entry.box ?? undefined, keep);

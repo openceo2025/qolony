@@ -441,6 +441,11 @@ class ColonyLayoutBody(BaseModel):
     keep: ColonyKeepBody = Field(default_factory=ColonyKeepBody)
 
 
+class ColonyAreaDeleteBody(BaseModel):
+    user_id: str
+    keep: ColonyKeepBody = Field(default_factory=ColonyKeepBody)
+
+
 class ColonyAssignBody(BaseModel):
     user_id: str
     assignee_user_id: str
@@ -1834,11 +1839,11 @@ def delete_colony_sweet(task_id: str, body: ColonyActorBody) -> dict[str, Any]:
 
 
 @app.post("/api/colony/areas/{task_id}/delete")
-def delete_colony_area(task_id: str, body: ColonyActorBody) -> dict[str, Any]:
+def delete_colony_area(task_id: str, body: ColonyAreaDeleteBody) -> dict[str, Any]:
     rt = get_runtime()
     # 空のエリアだけを消す（2026-12-22）。消してよいかはサーバーがいまの中身で決めるので、排他だけかける。
     with _guard_task_mutation():
-        return rt.colony.delete_area(body.user_id, task_id)
+        return rt.colony.delete_area(body.user_id, task_id, keep=_colony_keep(body.keep))
 
 
 @app.post("/api/colony/tasks/{task_id}/assign")

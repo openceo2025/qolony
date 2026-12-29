@@ -149,3 +149,25 @@ def test_taking_over_a_worked_sweet_asks_with_409_then_moves_on_yes(tmp_path, mo
     changes = client.get(f"/api/tasks/{sweet}/assignee-changes").json()["Changes"]
     assert changes[-1]["FromUserName"] == "top" and changes[-1]["ToUserName"] == "worker"
     assert changes[-1]["ActualMinutes"] == 90 and changes[-1]["Source"] == "colony_takeover"
+
+
+def test_deleting_an_area_keeps_the_neighbours_and_the_same_frame_can_be_restored(tmp_path, monkeypatch) -> None:
+    client, ids = _client(tmp_path, monkeypatch)
+    base = {"user_id": ids["top"], "end_date": "2026-12-01"}
+    frame = {"x": 400, "y": 0, "w": 400, "h": 300}
+    neighbour = client.post("/api/colony/areas", json={**base, "name": "自動で並ぶ"}).json()["task_id"]
+    gone = client.post("/api/colony/areas", json={**base, "name": "空", **frame}).json()["task_id"]
+    seen = {"task_id": neighbour, "x": 900, "y": 0, "w": 400, "h": 300}
+
+    res = client.post(
+        f"/api/colony/areas/{gone}/delete", json={"user_id": ids["top"], "keep": {"areas": [seen], "sweets": []}}
+    )
+    assert res.status_code == 200
+    placements = client.get("/api/colony/org", params={"user_id": ids["top"]}).json()["Placements"]
+    assert placements[neighbour] == {"X": 900, "Y": 0, "W": 400, "H": 300}
+    assert gone not in placements
+    assert client.post("/api/colony/areas", json={**base, "name": "空", **res.json()["frame"]}).status_code == 200
+
+    # keep を送らない古い画面からも、今までどおり消せる。
+    other = client.post("/api/colony/areas", json={**base, "name": "もう1つ"}).json()["task_id"]
+    assert client.post(f"/api/colony/areas/{other}/delete", json={"user_id": ids["top"]}).status_code == 200
