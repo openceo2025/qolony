@@ -1,0 +1,43 @@
+{
+  "qolony": {
+    "url": "http://127.0.0.1:8000",
+    "database": "qolony.db",
+    "user_id": "YOUR-ACTIVE-QOLONY-USER-ID"
+  },
+  "connections": {
+    "production-plan": {
+      "provider": "planner",
+      "plan_id": "YOUR-PLANNER-PLAN-ID",
+      "token_env": "QOLONY_SYNC_PLANNER"
+    },
+    "engineering-board": {
+      "provider": "azure-boards",
+      "organization": "YOUR-ORGANIZATION",
+      "project": "YOUR-PROJECT-NAME",
+      "token_env": "QOLONY_SYNC_AZURE"
+    },
+    "design-office": {
+      "provider": "openproject",
+      "url": "https://project.example.invalid",
+      "project_id": "7",
+      "token_env": "QOLONY_SYNC_OPENPROJECT"
+    }
+  },
+  "pairs": {
+    "design-review": {
+      "connection": "production-plan",
+      "qolony_task": "YOUR-FIRST-QOLONY-TASK-ID",
+      "external_task": "YOUR-PLANNER-TASK-ID"
+    },
+    "release-check": {
+      "connection": "engineering-board",
+      "qolony_task": "YOUR-SECOND-QOLONY-TASK-ID",
+      "external_task": "27"
+    },
+    "schedule-review": {
+      "connection": "design-office",
+      "qolony_task": "YOUR-THIRD-QOLONY-TASK-ID",
+      "external_task": "42"
+    }
+  }
+}

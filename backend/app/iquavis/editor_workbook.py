@@ -23,7 +23,7 @@ from app.iquavis.editor_models import (
     IquavisTaskSyncRecord,
     SyncedIquavisTarget,
 )
-from app.iquavis.ooxml_patch import OoxmlCellPatch, patch_ooxml_cells
+from app.iquavis.ooxml_patch import OoxmlCellPatch, patch_ooxml_cells, workbook_digest
 
 
 class IquavisEditorWorkbookError(RuntimeError):
@@ -324,10 +324,20 @@ def _parse_user_reference_from_columns(row: tuple[Any, ...], header: _WorksheetH
 
 
 class OpenpyxlIquavisEditorWorkbookAdapter:
+    def __init__(self):
+        self._digests: dict[Path, str] = {}
+
+    def _patch(self, path: Path, patches: list[OoxmlCellPatch], expected: str) -> None:
+        digest = patch_ooxml_cells(path, patches, expected_digest=expected)
+        if digest is not None:
+            self._digests[path.resolve()] = digest
+
+
     def load_snapshot(self, workbook_path: Path) -> IquavisEditorSnapshot:
         if not workbook_path.exists():
             raise FileNotFoundError(f"iquavis_editor.xlsm not found: {workbook_path}")
 
+        digest = workbook_digest(workbook_path)
         workbook = load_workbook(workbook_path, read_only=True, data_only=True, keep_vba=False)
         try:
             headers = self._find_headers(workbook)
@@ -346,6 +356,9 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
             )
             members = self._read_members(workbook, member_headers)
             sync_records = self._build_sync_records(workbook, task_headers, synced_targets)
+            if workbook_digest(workbook_path) != digest:
+                raise IquavisEditorWorkbookError("読み込み中に Excel が変更されました。再読込してください")
+            self._digests[workbook_path.resolve()] = digest
             return IquavisEditorSnapshot(
                 synced_targets=synced_targets,
                 task_domains=task_domains,
@@ -366,6 +379,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
         if not updates:
             return IquavisEditorSyncWriteResult()
 
+        expected = self._digests.get(workbook_path.resolve()) or workbook_digest(workbook_path)
         workbook = load_workbook(workbook_path, read_only=True, data_only=True, keep_vba=False)
         patches: list[OoxmlCellPatch] = []
         updated_ids: list[str] = []
@@ -413,7 +427,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
             workbook.close()
         if expected_ids - set(updated_ids):
             return IquavisEditorSyncWriteResult()
-        patch_ooxml_cells(workbook_path, patches)
+        self._patch(workbook_path, patches, expected)
         return IquavisEditorSyncWriteResult(updated_ids=list(dict.fromkeys(updated_ids)))
 
     def restore_iquavis_values(
@@ -427,6 +441,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
         if not updates:
             return IquavisEditorSyncWriteResult()
 
+        expected = self._digests.get(workbook_path.resolve()) or workbook_digest(workbook_path)
         workbook = load_workbook(workbook_path, read_only=True, data_only=True, keep_vba=False)
         patches: list[OoxmlCellPatch] = []
         updated_ids: list[str] = []
@@ -474,7 +489,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
             workbook.close()
         if expected_ids - set(updated_ids):
             return IquavisEditorSyncWriteResult()
-        patch_ooxml_cells(workbook_path, patches)
+        self._patch(workbook_path, patches, expected)
         return IquavisEditorSyncWriteResult(updated_ids=list(dict.fromkeys(updated_ids)))
 
     def clear_force_sync_requests(
@@ -488,6 +503,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
         if not target_ids:
             return IquavisEditorSyncWriteResult()
 
+        expected = self._digests.get(workbook_path.resolve()) or workbook_digest(workbook_path)
         workbook = load_workbook(workbook_path, read_only=True, data_only=True, keep_vba=False)
         patches: list[OoxmlCellPatch] = []
         cleared_ids: list[str] = []
@@ -519,7 +535,7 @@ class OpenpyxlIquavisEditorWorkbookAdapter:
                     cleared_ids.append(iquavis_id)
         finally:
             workbook.close()
-        patch_ooxml_cells(workbook_path, patches)
+        self._patch(workbook_path, patches, expected)
         return IquavisEditorSyncWriteResult(cleared_force_sync_ids=list(dict.fromkeys(cleared_ids)))
 
     def _find_headers(self, workbook: Any) -> list[_WorksheetHeader]:

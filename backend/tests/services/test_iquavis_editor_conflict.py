@@ -3024,3 +3024,48 @@ def test_confirmed_pending_is_not_rewritten_again(tmp_path) -> None:
 
     assert result.retried_task_ids == []
     assert task_id not in result.pending_iquavis_save_task_ids
+
+
+def test_normal_editor_sync_refuses_duplicate_identity_before_import_or_mutation(tmp_path) -> None:
+    service, repository, task_id = _build_service(tmp_path)
+    record = IquavisTaskSyncRecord("TASK-1", "task", _props(), _props(name="Must not win"))
+    snapshot = IquavisEditorSnapshot(task_sync_records=[record, replace(record, iquavis_current=_props(name="Neither"))])
+    adapter = FakeEditorWorkbookAdapter(snapshot)
+    with pytest.raises(UserInputError, match="TASK-1"):
+        IQuavisSyncService(repository=repository, tms_service=service).run_editor_snapshot_sync(
+            snapshot, workbook_path=tmp_path / "test.xlsm", adapter=adapter
+        )
+    assert repository.get_task(task_id).Name == "Task" and not adapter.written_updates
+
+
+def test_normal_editor_sync_detects_external_save_while_loading(tmp_path) -> None:
+    service, repository, task_id = _build_service(tmp_path)
+    workbook = tmp_path / "test.xlsm"
+    workbook.write_bytes(b"before")
+    class Changing(FakeEditorWorkbookAdapter):
+        def load_snapshot(self, workbook_path):
+            workbook_path.write_bytes(b"external save")
+            return self.snapshot
+    adapter = Changing(IquavisEditorSnapshot())
+    with pytest.raises(IquavisConflictStaleError):
+        IQuavisSyncService(repository=repository, tms_service=service).run_editor_workbook_sync(
+            workbook_path=workbook, adapter=adapter)
+    assert workbook.read_bytes() == b"external save" and not adapter.written_updates
+
+
+def test_normal_sync_rejects_duplicate_visible_workbook_rows_even_if_record_reader_collapses_them(tmp_path) -> None:
+    from openpyxl import Workbook
+    service, repository, task_id = _build_service(tmp_path)
+    path = tmp_path / "duplicate.xlsx"
+    book = Workbook()
+    ws = book.active
+    ws.title = "全タスク"
+    ws.append(["Id", "Name", "Type", "StartDate", "EndDate", "ProjectId"])
+    for name in ("候補A", "候補B"):
+        ws.append(["TASK-1", name, "Task", date.today(), date.today(), "P1"])
+    book.save(path)
+    book.close()
+    saved = path.read_bytes()
+    with pytest.raises(UserInputError, match="TASK-1"):
+        IQuavisSyncService(repository=repository, tms_service=service).run_editor_workbook_sync(workbook_path=path)
+    assert repository.get_task(task_id).Name == "Task" and saved == path.read_bytes()

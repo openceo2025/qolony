@@ -135,6 +135,10 @@ cd frontend && npm install && npm run check && npm test
 Server-Sent Events（`/api/changes/stream`）で「何が変わったか」を知らせ、画面はその種類だけを読み直します。
 タスク一覧は前回からの差分（`/api/tasks/delta`）で届きます。何百人で開いても、何もしていない間の通信はありません。
 
+## ほかのプロジェクト管理ツールと両側から編集する
+
+iQUAVIS の既存連携に加え、Microsoft Planner、Azure Boards、OpenProject のタスクを ID で個別にペアリングできます。外部連携は任意で、初回は読み取りだけのプレビュー。どの項目が往復できるか、競合時の採用、継続同期の開始方法は [連携ガイド](docs/companion-sync.ja.md) を参照してください。
+
 ## セキュリティ
 
 信頼できる LAN 内での利用を前提にしています。パスワードは管理タブに入るための簡易な確認で、
